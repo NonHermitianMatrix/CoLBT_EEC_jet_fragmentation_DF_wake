@@ -27,7 +27,9 @@ To run this analysis, run the code like so:
      ii) EEC_pbjet_ppgamma_match.py to match pb jet gamma after being quenched by QGP to pp jet gamma
      iii) EEC_leading_had_match.py to match leading hadron pt in pbpb and pp jets
      iv) EEC_gamma_match.py to macth initial gamma pt of pbpb and pp jets
- 4) Run EEC_comaparison_plots.py to get the normalized EEC_{j,orij} and the EEC_{j} for PbPb and pp embedded events made suing PbPb and pp constrints from step 3:
+     v) EEC_model_augmented_gamma_match.py to get weighted EEC of case iv using data only available in model and not in experiments
+     vi) EEC_augmented_gamma_match.py to get weighted EEC of case iv using data from model that is available in experiments
+ 5) Run EEC_comaparison_plots.py to get the normalized EEC_{j,orij} and the EEC_{j} for PbPb and pp embedded events made suing PbPb and pp constrints from step 3:
     Define the input as root file output of macros in step 3 and output as you want:
     input_file = ROOT.TFile.Open("/home/EEC_embed_augmented_expt_Regional.root", "READ")
     output_file = ROOT.TFile.Open("/home/EEC_embed_augmented_expt_Regional_opp.root", "RECREATE")
