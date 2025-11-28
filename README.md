@@ -33,46 +33,38 @@ To run this analysis, run the code like so:
     output_file = ROOT.TFile.Open("/home/EEC_embed_augmented_expt_Regional_opp.root", "RECREATE")
 
 Expected data structure of CoLBT, PP and created minimum bias events directory:
-/home/
-├── CoLBT/                                # PbPb collision events (heavy-ion)
+Root Directory
+├── /home/CoLBT/                          # PbPb collision events
 │   ├── event0/
-│   │   ├── hadjet.dat
-│   │   ├── gamma.dat
-│   │   ├── hadron.dat
-│   │   ├── NewConRecom.dat
-│   │   └── dNdEtaPtdPtdPhi_Charged.dat
+│   │   ├── hadjet.dat                    # Jet data (jet_no, px, py, pz, E, eta)
+│   │   ├── gamma.dat                     # Photon data (px, py, pz, E)
+│   │   ├── hadron.dat                    # Charged hadrons (pid, px, py, pz, E)
+│   │   ├── NewConRecom.dat               # Reconstructed particles (pid, px, py, pz, E, mass, x, y, z, t)
+│   │   └── dNdEtaPtdPtdPhi_Charged.dat   # Spectrum grid (NY×NPT×NPHI)
 │   ├── event1/
-│   │   └── [same structure as event0]
-│   ├── event2/
-│   └── ...
-│   └── event7999/
+│   │   └── [same files as event0]
+│   └── event...N/
 │
-├── PP/                                   # pp collision events (reference)
+├── /home/PP/                             # pp collision events (reference)
 │   ├── event0/
-│   │   ├── hadjet.dat
-│   │   ├── gamma.dat
-│   │   └── hadron.dat
+│   │   ├── hadjet.dat                    # Jet data
+│   │   ├── gamma.dat                     # Photon data
+│   │   └── hadron.dat                    # Hadron data
 │   ├── event1/
-│   │   └── [same structure as event0]
-│   ├── event2/
-│   └── ...
-│   └── event7999/
+│   │   └── [same files as event0]
+│   └── event...N/
 │
-└── Hydrobackground/                      # (Optional placeholder)
-
-./CoLBT_Minimum_Bias_Regional/            # Mixed/background events
-├── event0/
-│   ├── m1/                               # First mixed event sample
-│   │   ├── dNdEtaPtdPtdPhi_Charged.dat
-│   │   └── NewConRecom.dat
-│   ├── m2/                               # Second mixed event sample
-│   │   ├── dNdEtaPtdPtdPhi_Charged.dat
-│   │   └── NewConRecom.dat
-│   └── mixed/                            # Combined mixed event
-│       ├── dNdEtaPtdPtdPhi_Charged.dat
-│       └── NewConRecom.dat
-├── event1/
-│   └── [same structure as event0]
-├── event2/
-└── ...
-└── event7999/
+└── ./CoLBT_Minimum_Bias_Regional/        # Mixed/background events
+    ├── event0/
+    │   ├── m1/                           # First mixed event
+    │   │   ├── dNdEtaPtdPtdPhi_Charged.dat
+    │   │   └── NewConRecom.dat
+    │   ├── m2/                           # Second mixed event
+    │   │   ├── dNdEtaPtdPtdPhi_Charged.dat
+    │   │   └── NewConRecom.dat
+    │   └── mixed/                        # Combined mixed event
+    │       ├── dNdEtaPtdPtdPhi_Charged.dat
+    │       └── NewConRecom.dat
+    ├── event1/
+    │   └── [same structure as event0]
+    └── event...N/
