@@ -18,6 +18,8 @@ RANDOM_SEED = 22
 random.seed(RANDOM_SEED)
 np.random.seed(RANDOM_SEED) 
 
+N_HYDRO_EVENTS = 400
+
 def map_ang_mpitopi(x):
     return ((x + np.pi) % (2 * np.pi)) - np.pi
 
@@ -228,6 +230,17 @@ def load_spec_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=None, 
         print(f"Error processing spec data: {e}")
         return pd.DataFrame()
 
+def load_hydrobackground_particles(hydro_datapath, event_idx, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=np.inf, event_plane=None):
+    """Load particles from hydrobackground for ratio calculation.
+    Uses event{i%400}/dNdEtaPtdPtdPhi_Charged.dat
+    """
+    hydro_event_idx = event_idx % N_HYDRO_EVENTS
+    hydro_path = os.path.join(hydro_datapath, f"event{hydro_event_idx}")
+    
+    return load_spec_particles(hydro_path, jet_eta=jet_eta, jet_phi=jet_phi, 
+                               cone_radius=cone_radius, pt_min=pt_min, pt_max=pt_max, 
+                               event_plane=event_plane)
+
 def load_newconrecom_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None):
     try:
         newcon_path = os.path.join(filepath, "NewConRecom.dat")
@@ -273,6 +286,11 @@ def load_newconrecom_particles(filepath, jet_eta=None, jet_phi=None, cone_radius
         return pd.DataFrame()
 
 def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None, pt_min=None, pt_max=None, include_newcon=False):
+    """Loads particles from CoLBT_Minimum_Bias for m1, m2, or mixed events.
+    
+    Args:
+        include_newcon: If True, loads both spec and NewConRecom. If False, loads only spec.
+    """
     try:
         base_path = os.path.join("./CoLBT_Minimum_Bias_Regional", f"event{event_idx}", particle_type)
         
@@ -397,6 +415,7 @@ def _fill_eec_self_pairs(particles_df, jet_pt, jet_eta, jet_phi, hist_dict, acti
     w_modified = w.copy()
 
     if ratio_hist_info is not None:
+        
         m1m2_mask = (source == "spec_m1") | (source == "spec_m2") | (source == "newcon_m1") | (source == "newcon_m2")
         if np.any(m1m2_mask):
             deta_to_jet = eta[m1m2_mask] - jet_eta
@@ -568,13 +587,13 @@ def energy_energy_correlator_pbpbpp(
         d2_hists[key] = {
             'pbpb_spec': ROOT.TH2D(f"pbpb_spec_2d_{pt_min}_{pt_max}", "PbPb Spec;#Delta#eta;#Delta#phi", 
                                    n_eta_bins, eta_min, eta_max, n_phi_bins, phi_min, phi_max),
-            'mixed': ROOT.TH2D(f"mixed_2d_{pt_min}_{pt_max}", "Mixed;#Delta#eta;#Delta#phi", 
+            'hydro': ROOT.TH2D(f"hydro_2d_{pt_min}_{pt_max}", "Hydrobackground;#Delta#eta;#Delta#phi", 
                                n_eta_bins, eta_min, eta_max, n_phi_bins, phi_min, phi_max),
-            'ratio': ROOT.TH2D(f"ratio_2d_{pt_min}_{pt_max}", "Ratio (PbPb/Mixed);#Delta#eta;#Delta#phi", 
+            'ratio': ROOT.TH2D(f"ratio_2d_{pt_min}_{pt_max}", "Ratio (PbPb/Hydro);#Delta#eta;#Delta#phi", 
                                n_eta_bins, eta_min, eta_max, n_phi_bins, phi_min, phi_max),
         }
         d2_hists[key]['pbpb_spec'].Sumw2()
-        d2_hists[key]['mixed'].Sumw2()
+        d2_hists[key]['hydro'].Sumw2()
 
     n_pt_bins = len(gamma_pt_bins)
     pbpb_jet_counts = ROOT.TH1D("pbpb_jet_counts", "PbPb Jet Counts", n_pt_bins, 0, n_pt_bins)
@@ -624,11 +643,10 @@ def energy_energy_correlator_pbpbpp(
         
         pbpb_signal_all_df = pbpb_spec_df if not pbpb_spec_df.empty else pd.DataFrame()
 
-        mixed_df = load_colbt_mixed_particles(evt_idx, "mixed", jet_eta=None, jet_phi=None, 
-                                              cone_radius=None, event_plane=event_plane, 
-                                              pt_min=0.0, pt_max=None, include_newcon=True)
-
-        if pbpb_signal_all_df.empty or mixed_df.empty:
+        hydro_df = load_hydrobackground_particles(hydro_datapath, evt_idx, jet_eta=None, jet_phi=None, 
+                                                   cone_radius=None, pt_min=0.0, pt_max=None, 
+                                                   event_plane=event_plane)
+        if pbpb_signal_all_df.empty or hydro_df.empty:
             continue
 
         for pt_min_bin, pt_max_bin in active_pt_bins:
@@ -640,11 +658,11 @@ def energy_energy_correlator_pbpbpp(
                 w = pbpb_signal_all_df["weight"].to_numpy()
                 d2_hists[key]['pbpb_spec'].FillN(len(pbpb_signal_all_df), deta, dphi, w)
             
-            if not mixed_df.empty:
-                deta = (mixed_df["eta"] - jet_eta).to_numpy()
-                dphi = map_ang_mpitopi(mixed_df["phi"] - jet_phi).to_numpy()
-                w = mixed_df["weight"].to_numpy()
-                d2_hists[key]['mixed'].FillN(len(mixed_df), deta, dphi, w)
+            if not hydro_df.empty:
+                deta = (hydro_df["eta"] - jet_eta).to_numpy()
+                dphi = map_ang_mpitopi(hydro_df["phi"] - jet_phi).to_numpy()
+                w = hydro_df["weight"].to_numpy()
+                d2_hists[key]['hydro'].FillN(len(hydro_df), deta, dphi, w)
         
         phase1_events_processed += 1
 
@@ -654,7 +672,7 @@ def energy_energy_correlator_pbpbpp(
     ratio_hist_info_dict = {}
     
     for key, h_dict in d2_hists.items():
-        h_dict['ratio'].Divide(h_dict['pbpb_spec'], h_dict['mixed'])
+        h_dict['ratio'].Divide(h_dict['pbpb_spec'], h_dict['hydro'])
         
         h_ratio = h_dict['ratio']
         nx = h_ratio.GetNbinsX()
@@ -776,7 +794,6 @@ def energy_energy_correlator_pbpbpp(
                 continue
 
             try:
-                
                 pbpb_newcon_df = load_newconrecom_particles(pbpb_path, jet_eta, jet_phi, 
                                                            cone_radius=MAX_DR, event_plane=event_plane)
                 pp_hadron_df = load_hadron_particles(pp_path, pp_jet_eta, pp_jet_phi)
@@ -904,14 +921,14 @@ def energy_energy_correlator_pbpbpp(
 
     print("Saving 2D histograms...")
     pbpb_2d_dir = outfile.mkdir("PbPb_2D")
-    mixed_2d_dir = outfile.mkdir("Mixed_2D")
+    hydro_2d_dir = outfile.mkdir("Hydro_2D")
     ratio_2d_dir = outfile.mkdir("Ratio_2D")
     
     for key, h_dict in d2_hists.items():
         pbpb_2d_dir.cd()
         h_dict['pbpb_spec'].Write()
-        mixed_2d_dir.cd()
-        h_dict['mixed'].Write()
+        hydro_2d_dir.cd()
+        h_dict['hydro'].Write()
         ratio_2d_dir.cd()
         h_dict['ratio'].Write()
 
@@ -927,7 +944,7 @@ if __name__ == '__main__':
     pbpb_datapath  = "/home/CoLBT"
     pp_datapath    = "/home/PP"
     hydro_datapath = "/home/Hydrobackground"
-    outfilename    = "/home/EEC_embed_mb_augmented.root"
+    outfilename    = "/home/EEC_embed_mb_aug_test.root"
     energy_energy_correlator_pbpbpp(
         pbpb_datapath, pp_datapath, hydro_datapath, outfilename,
         start_file=0, end_file=7999, pp_start=0, pp_end=7999
