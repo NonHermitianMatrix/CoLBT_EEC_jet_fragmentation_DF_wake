@@ -273,11 +273,6 @@ def load_newconrecom_particles(filepath, jet_eta=None, jet_phi=None, cone_radius
         return pd.DataFrame()
 
 def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None, pt_min=None, pt_max=None, include_newcon=False):
-    """Loads particles from CoLBT_Minimum_Bias for m1, m2, or mixed events.
-    
-    Args:
-        include_newcon: If True, loads both spec and NewConRecom. If False, loads only spec.
-    """
     try:
         base_path = os.path.join("./CoLBT_Minimum_Bias_Regional", f"event{event_idx}", particle_type)
         
@@ -286,7 +281,6 @@ def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=N
                                      pt_max=pt_max if pt_max is not None else np.inf, 
                                      event_plane=None)
         
-        # Only load NewConRecom if include_newcon is True
         if include_newcon:
             newcon_df = load_newconrecom_particles(base_path, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None)
             
@@ -298,14 +292,12 @@ def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=N
         else:
             newcon_df = pd.DataFrame()
         
-        # Label sources for m1/m2
         if particle_type in ["m1", "m2"]:
             if not spec_df.empty:
                 spec_df["source"] = f"spec_{particle_type}"
             if not newcon_df.empty:
                 newcon_df["source"] = f"newcon_{particle_type}"
         
-        # Combine spec and newcon
         dfs_to_concat = []
         if not spec_df.empty:
             dfs_to_concat.append(spec_df)
@@ -317,11 +309,9 @@ def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=N
         if combined_df.empty:
             return pd.DataFrame()
         
-        # Apply event plane rotation if specified
         if event_plane is not None:
             combined_df["phi"] = map_ang_mpitopi(combined_df["phi"] - event_plane)
         
-        # Apply cone cut if specified
         if jet_eta is not None and jet_phi is not None and cone_radius is not None:
             dr_to_jet = delta_r(combined_df["eta"], combined_df["phi"], jet_eta, jet_phi)
             final_df = combined_df[dr_to_jet < cone_radius].copy()
@@ -407,7 +397,6 @@ def _fill_eec_self_pairs(particles_df, jet_pt, jet_eta, jet_phi, hist_dict, acti
     w_modified = w.copy()
 
     if ratio_hist_info is not None:
-        # Apply ratio weights to spec_m1, spec_m2, newcon_m1, and newcon_m2
         m1m2_mask = (source == "spec_m1") | (source == "spec_m2") | (source == "newcon_m1") | (source == "newcon_m2")
         if np.any(m1m2_mask):
             deta_to_jet = eta[m1m2_mask] - jet_eta
@@ -449,7 +438,6 @@ def _fill_eec_cross_pairs(df1, df2, jet_pt, jet_eta, jet_phi, hist_dict, active_
     
     w1_modified = w1.copy()
     if ratio_hist_info is not None:
-        # Apply ratio weights to spec_m1, spec_m2, newcon_m1, and newcon_m2
         m1m2_mask1 = (source1 == "spec_m1") | (source1 == "spec_m2") | (source1 == "newcon_m1") | (source1 == "newcon_m2")
         if np.any(m1m2_mask1):
             deta_to_jet1 = eta1[m1m2_mask1] - jet_eta
@@ -465,7 +453,6 @@ def _fill_eec_cross_pairs(df1, df2, jet_pt, jet_eta, jet_phi, hist_dict, active_
 
     w2_modified = w2.copy()
     if ratio_hist_info is not None:
-        # Apply ratio weights to spec_m1, spec_m2, newcon_m1, and newcon_m2
         m1m2_mask2 = (source2 == "spec_m1") | (source2 == "spec_m2") | (source2 == "newcon_m1") | (source2 == "newcon_m2")
         if np.any(m1m2_mask2):
             deta_to_jet2 = eta2[m1m2_mask2] - jet_eta
@@ -632,34 +619,27 @@ def energy_energy_correlator_pbpbpp(
         active_pt_bins = [(pt_min, pt_max) for pt_min, pt_max in gamma_pt_bins if pt_min <= pb_gamma_pt < pt_max]
         if not active_pt_bins: continue
 
-        # RATIO HISTOGRAM SIGNAL: Load only spec from PbPb (NO NewConRecom)
         pbpb_spec_df = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, 
                                            cone_radius=None, pt_min=0.0, pt_max=None, event_plane=event_plane)
         
-        # Use only spec for signal (no newcon)
         pbpb_signal_all_df = pbpb_spec_df if not pbpb_spec_df.empty else pd.DataFrame()
 
-        # RATIO HISTOGRAM MIXED: Load spec + newcon from mixed (include_newcon=True)
         mixed_df = load_colbt_mixed_particles(evt_idx, "mixed", jet_eta=None, jet_phi=None, 
                                               cone_radius=None, event_plane=event_plane, 
                                               pt_min=0.0, pt_max=None, include_newcon=True)
 
-        # Skip if either is empty
         if pbpb_signal_all_df.empty or mixed_df.empty:
             continue
 
-        # Fill 2D histograms for ratio calculation (accumulating over all events)
         for pt_min_bin, pt_max_bin in active_pt_bins:
             key = (pt_min_bin, pt_max_bin)
             
-            # Fill PbPb signal 2D histogram (spec only, no newcon)
             if not pbpb_signal_all_df.empty:
                 deta = (pbpb_signal_all_df["eta"] - jet_eta).to_numpy()
                 dphi = map_ang_mpitopi(pbpb_signal_all_df["phi"] - jet_phi).to_numpy()
                 w = pbpb_signal_all_df["weight"].to_numpy()
                 d2_hists[key]['pbpb_spec'].FillN(len(pbpb_signal_all_df), deta, dphi, w)
             
-            # Fill mixed 2D histogram (spec + newcon)
             if not mixed_df.empty:
                 deta = (mixed_df["eta"] - jet_eta).to_numpy()
                 dphi = map_ang_mpitopi(mixed_df["phi"] - jet_phi).to_numpy()
@@ -796,7 +776,7 @@ def energy_energy_correlator_pbpbpp(
                 continue
 
             try:
-                # Load PbPb signal particles (spec + newcon for EEC calculation)
+                
                 pbpb_newcon_df = load_newconrecom_particles(pbpb_path, jet_eta, jet_phi, 
                                                            cone_radius=MAX_DR, event_plane=event_plane)
                 pp_hadron_df = load_hadron_particles(pp_path, pp_jet_eta, pp_jet_phi)
@@ -812,7 +792,6 @@ def energy_energy_correlator_pbpbpp(
                     
                 pbpb_signal_df = pd.concat(dfs_to_concat, ignore_index=True) if dfs_to_concat else pd.DataFrame()
 
-                # M1 and M2: Load only spec, NO NewConRecom (include_newcon=False)
                 hydro_m1_df = load_colbt_mixed_particles(evt_idx, "m1", jet_eta, jet_phi, 
                                                         cone_radius=MAX_DR, event_plane=event_plane,
                                                         include_newcon=True)
@@ -823,7 +802,6 @@ def energy_energy_correlator_pbpbpp(
                 rotated_hadron_df = rotate_particles_to_match_axes(pp_hadron_df, pp_jet_eta, 
                                                                   pp_jet_phi, jet_eta, jet_phi)
                 
-                # PP signal mixed component: Load only spec, NO NewConRecom (include_newcon=False)
                 pp_mixed_df = load_colbt_mixed_particles(evt_idx, "mixed", jet_eta, jet_phi, 
                                                         cone_radius=MAX_DR, event_plane=event_plane,
                                                         include_newcon=False)
