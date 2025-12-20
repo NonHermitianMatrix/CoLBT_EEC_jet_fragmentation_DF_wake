@@ -1,5 +1,9 @@
 import ROOT
 
+# Disable stat box and title globally
+ROOT.gStyle.SetOptStat(0)
+ROOT.gStyle.SetOptTitle(0)
+
 def get_bin_width(hist, bin_num):
     return hist.GetBinWidth(bin_num)
 
@@ -46,6 +50,13 @@ def extract_histogram_parameters(hist_name):
     except:
         return None
 
+def draw_info_text(x=0.55, y=0.85):
+    latex = ROOT.TLatex()
+    latex.SetNDC()
+    latex.SetTextSize(0.035)
+    latex.SetTextFont(42)
+    latex.DrawLatex(x, y, "0-10% centrality, #sqrt{s_{NN}} = 5.02 TeV")
+
 def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, pbpb_newcon_cone_processed, pp_hadron_cone_processed, output_file):
     dirs_to_create = [
         "combined_comparison_plots",
@@ -54,8 +65,8 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         "pp_only_plots",
         "markers_only_plots",
         "pbpb_markers_pp_dashed",
-        "pbpb_markers_pbpb_dashed",  # PbPb markers with PbPb dashed
-        "pbpb_markers_both_dashed"    # NEW: PbPb markers with both PP and PbPb dashed
+        "pbpb_markers_pbpb_dashed",
+        "pbpb_markers_both_dashed"
     ]
     
     for dir_name in dirs_to_create:
@@ -99,47 +110,112 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         canvas_name_base = f"combined_{pbpb_key}"
         title_info = f"n_{n_exp}, p_{{T}}^{{jet}} > 50 GeV/c, p_{{T}}^{{#gamma}} > 100 GeV/c, p_{{T,h}} > {pch_cut} GeV/c"
         
-        # PbPb markers - solid circles (style 20)
+        # Remove stats box from histograms
+        pbpb_hist.SetStats(0)
+        pp_hist.SetStats(0)
+        pbpb_newcon_hist.SetStats(0)
+        pp_hadron_hist.SetStats(0)
+        
+        # Remove title from histograms
+        pbpb_hist.SetTitle("")
+        pp_hist.SetTitle("")
+        pbpb_newcon_hist.SetTitle("")
+        pp_hadron_hist.SetTitle("")
+        
         pbpb_graph = ROOT.TGraphErrors(pbpb_hist)
         for i in range(pbpb_graph.GetN()):
             pbpb_graph.SetPointError(i, 0, pbpb_hist.GetBinError(i+1))
         pbpb_graph.SetLineColor(4)
         pbpb_graph.SetMarkerColor(4)
-        pbpb_graph.SetMarkerStyle(20)  # Solid circle
+        pbpb_graph.SetMarkerStyle(20)
         pbpb_graph.SetMarkerSize(0.8)
         pbpb_graph.SetLineWidth(2)
         
-        # PP markers - hollow circles (style 24)
         pp_graph = ROOT.TGraphErrors(pp_hist)
         for i in range(pp_graph.GetN()):
             pp_graph.SetPointError(i, 0, pp_hist.GetBinError(i+1))
         pp_graph.SetLineColor(2)
         pp_graph.SetMarkerColor(2)
-        pp_graph.SetMarkerStyle(24)  # Open circle (hollow)
+        pp_graph.SetMarkerStyle(24)
         pp_graph.SetMarkerSize(0.8)
         pp_graph.SetLineWidth(2)
         
-        # PbPb dashed line - style 2 (regular dashed)
         pbpb_newcon_graph = ROOT.TGraphErrors(pbpb_newcon_hist)
         for i in range(pbpb_newcon_graph.GetN()):
             pbpb_newcon_graph.SetPointError(i, 0, pbpb_newcon_hist.GetBinError(i+1))
         pbpb_newcon_graph.SetLineColor(4)
         pbpb_newcon_graph.SetMarkerColor(4)
-        pbpb_newcon_graph.SetLineStyle(2)  # Regular dashed
+        pbpb_newcon_graph.SetLineStyle(2)
         pbpb_newcon_graph.SetLineWidth(2)
         pbpb_newcon_graph.SetMarkerStyle(1)
         pbpb_newcon_graph.SetMarkerSize(0)
         
-        # PP dashed line - style 7 (long dashed) for differentiation
         pp_hadron_graph = ROOT.TGraphErrors(pp_hadron_hist)
         for i in range(pp_hadron_graph.GetN()):
             pp_hadron_graph.SetPointError(i, 0, pp_hadron_hist.GetBinError(i+1))
         pp_hadron_graph.SetLineColor(2)
         pp_hadron_graph.SetMarkerColor(2)
-        pp_hadron_graph.SetLineStyle(7)  # Long dashed (different from PbPb)
+        pp_hadron_graph.SetLineStyle(7)
         pp_hadron_graph.SetLineWidth(2)
         pp_hadron_graph.SetMarkerStyle(1)
         pp_hadron_graph.SetMarkerSize(0)
+        
+        # Clone for inset with rebinning by 2
+        pbpb_hist_inset = pbpb_hist.Clone("pbpb_hist_inset")
+        pbpb_hist_inset.Rebin(1)
+        pbpb_hist_inset.SetStats(0)
+        pbpb_hist_inset.SetTitle("")
+        pp_hist_inset = pp_hist.Clone("pp_hist_inset")
+        pp_hist_inset.Rebin(1)
+        pp_hist_inset.SetStats(0)
+        pp_hist_inset.SetTitle("")
+        pbpb_newcon_hist_inset = pbpb_newcon_hist.Clone("pbpb_newcon_hist_inset")
+        pbpb_newcon_hist_inset.Rebin(1)
+        pbpb_newcon_hist_inset.SetStats(0)
+        pbpb_newcon_hist_inset.SetTitle("")
+        pp_hadron_hist_inset = pp_hadron_hist.Clone("pp_hadron_hist_inset")
+        pp_hadron_hist_inset.Rebin(1)
+        pp_hadron_hist_inset.SetStats(0)
+        pp_hadron_hist_inset.SetTitle("")
+        
+        # Inset graphs with thinner markers
+        pbpb_graph_inset = ROOT.TGraphErrors(pbpb_hist_inset)
+        for i in range(pbpb_graph_inset.GetN()):
+            pbpb_graph_inset.SetPointError(i, 0, pbpb_hist_inset.GetBinError(i+1))
+        pbpb_graph_inset.SetLineColor(4)
+        pbpb_graph_inset.SetMarkerColor(4)
+        pbpb_graph_inset.SetMarkerStyle(20)
+        pbpb_graph_inset.SetMarkerSize(0.3)
+        pbpb_graph_inset.SetLineWidth(1)
+        
+        pp_graph_inset = ROOT.TGraphErrors(pp_hist_inset)
+        for i in range(pp_graph_inset.GetN()):
+            pp_graph_inset.SetPointError(i, 0, pp_hist_inset.GetBinError(i+1))
+        pp_graph_inset.SetLineColor(2)
+        pp_graph_inset.SetMarkerColor(2)
+        pp_graph_inset.SetMarkerStyle(24)
+        pp_graph_inset.SetMarkerSize(0.3)
+        pp_graph_inset.SetLineWidth(1)
+        
+        pbpb_newcon_graph_inset = ROOT.TGraphErrors(pbpb_newcon_hist_inset)
+        for i in range(pbpb_newcon_graph_inset.GetN()):
+            pbpb_newcon_graph_inset.SetPointError(i, 0, pbpb_newcon_hist_inset.GetBinError(i+1))
+        pbpb_newcon_graph_inset.SetLineColor(4)
+        pbpb_newcon_graph_inset.SetMarkerColor(4)
+        pbpb_newcon_graph_inset.SetLineStyle(2)
+        pbpb_newcon_graph_inset.SetLineWidth(1)
+        pbpb_newcon_graph_inset.SetMarkerStyle(1)
+        pbpb_newcon_graph_inset.SetMarkerSize(0)
+        
+        pp_hadron_graph_inset = ROOT.TGraphErrors(pp_hadron_hist_inset)
+        for i in range(pp_hadron_graph_inset.GetN()):
+            pp_hadron_graph_inset.SetPointError(i, 0, pp_hadron_hist_inset.GetBinError(i+1))
+        pp_hadron_graph_inset.SetLineColor(2)
+        pp_hadron_graph_inset.SetMarkerColor(2)
+        pp_hadron_graph_inset.SetLineStyle(7)
+        pp_hadron_graph_inset.SetLineWidth(1)
+        pp_hadron_graph_inset.SetMarkerStyle(1)
+        pp_hadron_graph_inset.SetMarkerSize(0)
         
         all_hists = [pbpb_hist, pp_hist, pbpb_newcon_hist, pp_hadron_hist]
         max_value = max([h.GetMaximum() for h in all_hists]) * 1.3
@@ -151,7 +227,7 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
             min_value = min_value * 1.2
         
         output_file.cd("combined_comparison_plots")
-        canvas = ROOT.TCanvas(canvas_name_base, f"Combined Comparison: {title_info}", 1000, 700)
+        canvas = ROOT.TCanvas(canvas_name_base, "", 1000, 700)
         canvas.SetLogx()
         canvas.SetLeftMargin(0.12)
         canvas.SetRightMargin(0.05)
@@ -179,16 +255,15 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pp_hadron_graph.Draw("PE SAME")
         
         legend = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend.SetFillStyle(1001)
-        legend.SetFillColor(ROOT.kWhite)
-        legend.SetBorderSize(1)
+        legend.SetFillStyle(0)
+        legend.SetBorderSize(0)
         legend.SetTextSize(0.035)
         legend.SetTextFont(42)
         legend.SetHeader("EEC of Charged Hadrons")
-        legend.AddEntry(pbpb_graph, "EEC_{j,aug} (Pb+Pb)", "p")
-        legend.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} Pb+Pb", "l")
-        legend.AddEntry(pp_graph, "EEC_{j,aug} (p+p)", "p")
-        legend.AddEntry(pp_hadron_graph, "EEC_{j,orij} (p+p)", "l")
+        legend.AddEntry(pbpb_graph, "EEC_{j,aug} [Pb+Pb]", "p")
+        legend.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} [Pb+Pb]", "l")
+        legend.AddEntry(pp_graph, "EEC_{j,aug} [p+p]", "p")
+        legend.AddEntry(pp_hadron_graph, "EEC_{j,orij} [p+p]", "l")
         legend.Draw()
         
         zero_line = ROOT.TLine(pbpb_hist.GetXaxis().GetXmin(), 0, pbpb_hist.GetXaxis().GetXmax(), 0)
@@ -197,10 +272,55 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         zero_line.SetLineWidth(1)
         zero_line.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
+        
+        inset_pad = ROOT.TPad("inset_pad", "inset_pad", 0.52, 0.38, 0.92, 0.7)
+        inset_pad.SetLogx()
+        inset_pad.SetLeftMargin(0.04)
+        inset_pad.SetRightMargin(0.05)
+        inset_pad.SetTopMargin(0.10)
+        inset_pad.SetBottomMargin(0.08)
+        inset_pad.Draw()
+        inset_pad.cd()
+        
+        inset_frame = pbpb_hist_inset.Clone("inset_frame")
+        inset_frame.SetStats(0)
+        inset_frame.SetTitle("")
+        inset_frame.GetXaxis().SetRangeUser(0.09, 1)
+        inset_frame.SetMinimum(0)
+        inset_frame.SetMaximum(750e-6)
+        inset_frame.GetXaxis().SetLabelSize(0.06)
+        inset_frame.GetYaxis().SetLabelSize(0.06)
+        inset_frame.GetXaxis().SetTitleSize(0)
+        inset_frame.GetYaxis().SetTitleSize(0)
+        inset_frame.SetLineColor(0)
+        # Move the exponent to the top left of the inset
+        inset_frame.GetYaxis().SetMaxDigits(3)
+        ROOT.TGaxis.SetExponentOffset(-0.05, 0.01, "y")
+        inset_frame.Draw("HIST")
+        
+        pbpb_graph_inset.Draw("PE SAME")
+        pp_graph_inset.Draw("PE SAME")
+        pbpb_newcon_graph_inset.Draw("L SAME")
+        pbpb_newcon_graph_inset.Draw("PE SAME")
+        pp_hadron_graph_inset.Draw("L SAME")
+        pp_hadron_graph_inset.Draw("PE SAME")
+        
+        zero_line_inset = ROOT.TLine(0.09, 0, 1, 0)
+        zero_line_inset.SetLineStyle(3)
+        zero_line_inset.SetLineColor(ROOT.kGray+1)
+        zero_line_inset.SetLineWidth(1)
+        zero_line_inset.Draw("same")
+        
+        canvas.cd()
         canvas.Write()
         
+        # Reset exponent offset for main plots
+        ROOT.TGaxis.SetExponentOffset(0, 0, "y")
+        
         output_file.cd("combined_comparison_plots_o")
-        canvas_dashed = ROOT.TCanvas(f"dashed_{canvas_name_base}", f"Dashed Lines Only: {title_info}", 1000, 700)
+        canvas_dashed = ROOT.TCanvas(f"dashed_{canvas_name_base}", "", 1000, 700)
         canvas_dashed.SetLogx()
         canvas_dashed.SetLeftMargin(0.12)
         canvas_dashed.SetRightMargin(0.05)
@@ -214,23 +334,24 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pp_hadron_graph.Draw("PE SAME")
         
         legend_dashed = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend_dashed.SetFillStyle(1001)
-        legend_dashed.SetFillColor(ROOT.kWhite)
-        legend_dashed.SetBorderSize(1)
+        legend_dashed.SetFillStyle(0)
+        legend_dashed.SetBorderSize(0)
         legend_dashed.SetTextSize(0.035)
         legend_dashed.SetTextFont(42)
         legend_dashed.SetHeader("EEC")
-        legend_dashed.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} Pb+Pb", "l")
-        legend_dashed.AddEntry(pp_hadron_graph, "EEC_{j,orij} (p+p)", "l")
+        legend_dashed.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} [Pb+Pb]", "l")
+        legend_dashed.AddEntry(pp_hadron_graph, "EEC_{j,orij} [p+p]", "l")
         legend_dashed.Draw()
         
         zero_line_dashed = zero_line.Clone()
         zero_line_dashed.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
         canvas_dashed.Write()
         
         output_file.cd("pbpb_only_plots")
-        canvas_pbpb = ROOT.TCanvas(f"pbpb_{canvas_name_base}", f"PbPb Data Only: {title_info}", 1000, 700)
+        canvas_pbpb = ROOT.TCanvas(f"pbpb_{canvas_name_base}", "", 1000, 700)
         canvas_pbpb.SetLogx()
         canvas_pbpb.SetLeftMargin(0.12)
         canvas_pbpb.SetRightMargin(0.05)
@@ -241,21 +362,22 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pbpb_graph.Draw("PE SAME")
         
         legend_pbpb = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend_pbpb.SetFillStyle(1001)
-        legend_pbpb.SetFillColor(ROOT.kWhite)
-        legend_pbpb.SetBorderSize(1)
+        legend_pbpb.SetFillStyle(0)
+        legend_pbpb.SetBorderSize(0)
         legend_pbpb.SetTextSize(0.035)
         legend_pbpb.SetTextFont(42)
-        legend_pbpb.AddEntry(pbpb_graph, "EEC_{j,aug} (Pb+Pb)", "p")
+        legend_pbpb.AddEntry(pbpb_graph, "EEC_{j,aug} [Pb+Pb]", "p")
         legend_pbpb.Draw()
         
         zero_line_pbpb = zero_line.Clone()
         zero_line_pbpb.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
         canvas_pbpb.Write()
         
         output_file.cd("pp_only_plots")
-        canvas_pp = ROOT.TCanvas(f"pp_{canvas_name_base}", f"PP Data Only: {title_info}", 1000, 700)
+        canvas_pp = ROOT.TCanvas(f"pp_{canvas_name_base}", "", 1000, 700)
         canvas_pp.SetLogx()
         canvas_pp.SetLeftMargin(0.12)
         canvas_pp.SetRightMargin(0.05)
@@ -266,21 +388,22 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pp_graph.Draw("PE SAME")
         
         legend_pp = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend_pp.SetFillStyle(1001)
-        legend_pp.SetFillColor(ROOT.kWhite)
-        legend_pp.SetBorderSize(1)
+        legend_pp.SetFillStyle(0)
+        legend_pp.SetBorderSize(0)
         legend_pp.SetTextSize(0.035)
         legend_pp.SetTextFont(42)
-        legend_pp.AddEntry(pp_graph, "EEC_{j,aug} (p+p)", "p")
+        legend_pp.AddEntry(pp_graph, "EEC_{j,aug} [p+p]", "p")
         legend_pp.Draw()
         
         zero_line_pp = zero_line.Clone()
         zero_line_pp.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
         canvas_pp.Write()
         
         output_file.cd("markers_only_plots")
-        canvas_markers = ROOT.TCanvas(f"markers_{canvas_name_base}", f"Markers Only: {title_info}", 1000, 700)
+        canvas_markers = ROOT.TCanvas(f"markers_{canvas_name_base}", "", 1000, 700)
         canvas_markers.SetLogx()
         canvas_markers.SetLeftMargin(0.12)
         canvas_markers.SetRightMargin(0.05)
@@ -292,23 +415,24 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pp_graph.Draw("PE SAME")
         
         legend_markers = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend_markers.SetFillStyle(1001)
-        legend_markers.SetFillColor(ROOT.kWhite)
-        legend_markers.SetBorderSize(1)
+        legend_markers.SetFillStyle(0)
+        legend_markers.SetBorderSize(0)
         legend_markers.SetTextSize(0.035)
         legend_markers.SetTextFont(42)
         legend_markers.SetHeader("EEC of Charged Hadrons")
-        legend_markers.AddEntry(pbpb_graph, "EEC_{j,aug} (Pb+Pb)", "p")
-        legend_markers.AddEntry(pp_graph, "EEC_{j,aug} (p+p)", "p")
+        legend_markers.AddEntry(pbpb_graph, "EEC_{j,aug} [Pb+Pb]", "p")
+        legend_markers.AddEntry(pp_graph, "EEC_{j,aug} [p+p]", "p")
         legend_markers.Draw()
         
         zero_line_markers = zero_line.Clone()
         zero_line_markers.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
         canvas_markers.Write()
         
         output_file.cd("pbpb_markers_pp_dashed")
-        canvas_pbpb_pp_dashed = ROOT.TCanvas(f"pbpb_pp_dashed_{canvas_name_base}", f"PbPb Markers + PP Dashed: {title_info}", 1000, 700)
+        canvas_pbpb_pp_dashed = ROOT.TCanvas(f"pbpb_pp_dashed_{canvas_name_base}", "", 1000, 700)
         canvas_pbpb_pp_dashed.SetLogx()
         canvas_pbpb_pp_dashed.SetLeftMargin(0.12)
         canvas_pbpb_pp_dashed.SetRightMargin(0.05)
@@ -321,24 +445,24 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pp_hadron_graph.Draw("PE SAME")
         
         legend_pbpb_pp_dashed = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend_pbpb_pp_dashed.SetFillStyle(1001)
-        legend_pbpb_pp_dashed.SetFillColor(ROOT.kWhite)
-        legend_pbpb_pp_dashed.SetBorderSize(1)
+        legend_pbpb_pp_dashed.SetFillStyle(0)
+        legend_pbpb_pp_dashed.SetBorderSize(0)
         legend_pbpb_pp_dashed.SetTextSize(0.035)
         legend_pbpb_pp_dashed.SetTextFont(42)
         legend_pbpb_pp_dashed.SetHeader("EEC of Charged Hadrons")
-        legend_pbpb_pp_dashed.AddEntry(pbpb_graph, "EEC_{j,aug} (Pb+Pb)", "p")
-        legend_pbpb_pp_dashed.AddEntry(pp_hadron_graph, "EEC_{j,orij} (p+p)", "l")
+        legend_pbpb_pp_dashed.AddEntry(pbpb_graph, "EEC_{j,aug} [Pb+Pb]", "p")
+        legend_pbpb_pp_dashed.AddEntry(pp_hadron_graph, "EEC_{j,orij} [p+p]", "l")
         legend_pbpb_pp_dashed.Draw()
         
         zero_line_pbpb_pp_dashed = zero_line.Clone()
         zero_line_pbpb_pp_dashed.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
         canvas_pbpb_pp_dashed.Write()
         
-        # PbPb markers with PbPb dashed
         output_file.cd("pbpb_markers_pbpb_dashed")
-        canvas_pbpb_pbpb_dashed = ROOT.TCanvas(f"pbpb_pbpb_dashed_{canvas_name_base}", f"PbPb Markers + PbPb Dashed: {title_info}", 1000, 700)
+        canvas_pbpb_pbpb_dashed = ROOT.TCanvas(f"pbpb_pbpb_dashed_{canvas_name_base}", "", 1000, 700)
         canvas_pbpb_pbpb_dashed.SetLogx()
         canvas_pbpb_pbpb_dashed.SetLeftMargin(0.12)
         canvas_pbpb_pbpb_dashed.SetRightMargin(0.05)
@@ -351,24 +475,24 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pbpb_newcon_graph.Draw("PE SAME")
         
         legend_pbpb_pbpb_dashed = ROOT.TLegend(0.15, 0.75, 0.45, 0.92)
-        legend_pbpb_pbpb_dashed.SetFillStyle(1001)
-        legend_pbpb_pbpb_dashed.SetFillColor(ROOT.kWhite)
-        legend_pbpb_pbpb_dashed.SetBorderSize(1)
+        legend_pbpb_pbpb_dashed.SetFillStyle(0)
+        legend_pbpb_pbpb_dashed.SetBorderSize(0)
         legend_pbpb_pbpb_dashed.SetTextSize(0.035)
         legend_pbpb_pbpb_dashed.SetTextFont(42)
         legend_pbpb_pbpb_dashed.SetHeader("EEC of Charged Hadrons")
-        legend_pbpb_pbpb_dashed.AddEntry(pbpb_graph, "EEC_{j,aug} (Pb+Pb)", "p")
-        legend_pbpb_pbpb_dashed.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} (Pb+Pb)", "l")
+        legend_pbpb_pbpb_dashed.AddEntry(pbpb_graph, "EEC_{j,aug} [Pb+Pb]", "p")
+        legend_pbpb_pbpb_dashed.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} [Pb+Pb]", "l")
         legend_pbpb_pbpb_dashed.Draw()
         
         zero_line_pbpb_pbpb_dashed = zero_line.Clone()
         zero_line_pbpb_pbpb_dashed.Draw("same")
         
+        draw_info_text(0.55, 0.85)
+        
         canvas_pbpb_pbpb_dashed.Write()
         
-        # NEW: PbPb markers with both PP and PbPb dashed
         output_file.cd("pbpb_markers_both_dashed")
-        canvas_both_dashed = ROOT.TCanvas(f"pbpb_both_dashed_{canvas_name_base}", f"PbPb Markers + Both Dashed: {title_info}", 1000, 700)
+        canvas_both_dashed = ROOT.TCanvas(f"pbpb_both_dashed_{canvas_name_base}", "", 1000, 700)
         canvas_both_dashed.SetLogx()
         canvas_both_dashed.SetLeftMargin(0.12)
         canvas_both_dashed.SetRightMargin(0.05)
@@ -382,20 +506,21 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
         pp_hadron_graph.Draw("L SAME")
         pp_hadron_graph.Draw("PE SAME")
         
-        legend_both_dashed = ROOT.TLegend(0.15, 0.70, 0.45, 0.92)  # Slightly taller legend for 3 entries
-        legend_both_dashed.SetFillStyle(1001)
-        legend_both_dashed.SetFillColor(ROOT.kWhite)
-        legend_both_dashed.SetBorderSize(1)
+        legend_both_dashed = ROOT.TLegend(0.15, 0.70, 0.45, 0.92)
+        legend_both_dashed.SetFillStyle(0)
+        legend_both_dashed.SetBorderSize(0)
         legend_both_dashed.SetTextSize(0.035)
         legend_both_dashed.SetTextFont(42)
         legend_both_dashed.SetHeader("EEC of Charged Hadrons")
-        legend_both_dashed.AddEntry(pbpb_graph, "EEC_{j,aug} (Pb+Pb)", "p")
-        legend_both_dashed.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} (Pb+Pb)", "l")
-        legend_both_dashed.AddEntry(pp_hadron_graph, "EEC_{j,orij} (p+p)", "l")
+        legend_both_dashed.AddEntry(pbpb_graph, "EEC_{j,aug} [Pb+Pb]", "p")
+        legend_both_dashed.AddEntry(pbpb_newcon_graph, "EEC_{j,orij} [Pb+Pb]", "l")
+        legend_both_dashed.AddEntry(pp_hadron_graph, "EEC_{j,orij} [p+p]", "l")
         legend_both_dashed.Draw()
         
         zero_line_both_dashed = zero_line.Clone()
         zero_line_both_dashed.Draw("same")
+        
+        draw_info_text(0.55, 0.85)
         
         canvas_both_dashed.Write()
         
@@ -404,8 +529,8 @@ def create_combined_comparison_plots_with_variations(pbpb_results, pp_results, p
     return plots_created
 
 def process_data(rebin_factor=8):
-    input_file = ROOT.TFile.Open("/home/EEC_embed_augmented_expt_Regional.root", "READ")
-    output_file = ROOT.TFile.Open("/home/EEC_embed_augmented_expt_Regional_opp.root", "RECREATE")
+    input_file = ROOT.TFile.Open("/home/EEC_paper_macros/EEC_embed_mb_aug_test.root", "READ")
+    output_file = ROOT.TFile.Open("/home/EEC_paper_macros/EEC_embed_mb_aug_test_opp.root", "RECREATE")
     
     print("=== DEBUG: Available histograms in input file ===")
     input_file.ls()
@@ -568,5 +693,5 @@ def process_data(rebin_factor=8):
     input_file.Close()
 
 if __name__ == "__main__":
-    rebin_factor = 1
+    rebin_factor = 2
     process_data(rebin_factor)
