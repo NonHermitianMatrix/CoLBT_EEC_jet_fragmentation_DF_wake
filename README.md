@@ -1,6 +1,6 @@
 # Energy-energy correlators of jets in heavy-ion collisions
 
-This repository holds the analysis code for the paper:
+This repository holds the analysis code for the paper (please cite it when using these codes' methods):
 
 > **Probing jet-medium interactions in heavy-ion collisions using energy-energy correlators**
 > Rushil Saraswat\*, Aditya Prasad Dash\*, Huan Zhong Huang, Gang Wang, Xin-Nian Wang, Zhong Yang
