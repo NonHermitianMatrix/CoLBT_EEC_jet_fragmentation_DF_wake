@@ -5,6 +5,8 @@ from ROOT import TFile, TH1D, TLorentzVector, gROOT
 import math
 import os
 import random
+from functools import lru_cache
+from scipy.interpolate import CubicSpline
 from spec_new import *
 from const import *
 
@@ -25,12 +27,61 @@ def delta_r(eta1, phi1, eta2, phi2):
     deta = eta1 - eta2
     return np.sqrt(deta**2 + dphi**2)
 
+# ----------------------------------------------------------------------
+# Event and particle selection of the paper (Sec. II A and Fig. 1 caption)
+# ----------------------------------------------------------------------
+MIN_GAMMA_PT = 100.0                    # pT,gamma > 100 GeV/c
+MAX_GAMMA_ETA = 1.44                    # |eta_gamma| < 1.44
+MIN_JET_PT = 50.0                       # pT,jet > 50 GeV/c
+MAX_JET_ETA = 1.6                       # |eta_jet| < 1.6
+MIN_DPHI_GAMMA_JET = 2.0 * np.pi / 3.0  # |phi_jet - phi_gamma| > 2pi/3
+MIN_HADRON_PT = 0.02                    # charged hadron pT > 20 MeV/c
+MAX_XJG = 1.2                           # Fig. 4: pT,jet/pT,gamma <= 1.2 in Pb+Pb
+
+def passes_paper_selection(gamma_px, gamma_py, gamma_pz, jet_px, jet_py, jet_eta):
+    """True if the gamma-jet pair passes the photon, jet and back-to-back cuts of the paper."""
+    gamma_pt = np.hypot(gamma_px, gamma_py)
+    jet_pt = np.hypot(jet_px, jet_py)
+    if not (gamma_pt > MIN_GAMMA_PT and jet_pt > MIN_JET_PT):
+        return False
+    gamma_eta = np.arcsinh(gamma_pz / gamma_pt)
+    if not (np.abs(gamma_eta) < MAX_GAMMA_ETA and np.abs(jet_eta) < MAX_JET_ETA):
+        return False
+    dphi = map_ang_mpitopi(np.arctan2(jet_py, jet_px) - np.arctan2(gamma_py, gamma_px))
+    return bool(np.abs(dphi) > MIN_DPHI_GAMMA_JET)
+
+def event_passes_paper_selection(gamma_df, hadjet_df):
+    """Apply the selection to the first photon and first jet of an event."""
+    g, j = gamma_df.iloc[0], hadjet_df.iloc[0]
+    return passes_paper_selection(g["px"], g["py"], g["pz"], j["px"], j["py"], j["eta"])
+
+@lru_cache(maxsize=16)
+def read_spec_file(filename):
+    """Read dNdEtaPtdPtdPhi_Charged.dat once and keep the last few events in memory."""
+    spec = np.loadtxt(filename).reshape(NY, NPT, NPHI) / (HBARC**3.0)
+    spec.setflags(write=False)
+    return spec
+
+def rotate_spec_in_phi(spec, angle):
+    """Rotate a soft-hadron spectrum by +angle around the beam axis.
+    The rotated spectrum is evaluated on the PHI grid, so that the signal and the
+    mixed events keep the same grid, and the yield of each (eta, pT) bin is conserved."""
+    phi_ext = np.append(PHI, PHI[0] + 2.0 * np.pi)
+    spec_ext = np.concatenate((spec, spec[:, :, :1]), axis=2)
+    spline = CubicSpline(phi_ext, spec_ext, axis=2, bc_type="periodic")
+    phi_query = (PHI - angle - PHI[0]) % (2.0 * np.pi) + PHI[0]
+    rotated = np.clip(spline(phi_query), 0.0, None)
+    phi_w = np.pi * np.concatenate((gaulew48, gaulew48[::-1]))
+    old = (spec * phi_w).sum(axis=2, keepdims=True)
+    new = (rotated * phi_w).sum(axis=2, keepdims=True)
+    return rotated * np.divide(old, new, out=np.ones_like(old), where=new > 0)
+
 def load_hadron_particles(filepath, jet_eta=None, jet_phi=None):
     try:
         hadron_path = os.path.join(filepath, "hadron.dat")
         if not os.path.exists(hadron_path):
             return pd.DataFrame()
-        hadron_df = pd.read_csv(hadron_path, sep='\s+', names=["pid", "px","py","pz","E"], engine='python')
+        hadron_df = pd.read_csv(hadron_path, sep=r'\s+', names=["pid", "px","py","pz","E"], engine='python')
         if hadron_df.empty:
             return pd.DataFrame()
         hadron_df["pt"] = np.sqrt(hadron_df["px"]**2 + hadron_df["py"]**2)
@@ -42,7 +93,7 @@ def load_hadron_particles(filepath, jet_eta=None, jet_phi=None):
         hadron_df.loc[valid_eta, "eta"] = 0.5 * np.log((hadron_df.loc[valid_eta, "p"] + hadron_df.loc[valid_eta, "pz"]) / p_minus_pz[valid_eta])
         hadron_df.dropna(subset=['eta'], inplace=True)
         charged_pids = [211, 321, 2212, 3222, 3112, 3312, 3334, 11, 13]
-        charged_particles_df = hadron_df[np.abs(hadron_df["pid"]).isin(charged_pids)].copy()
+        charged_particles_df = hadron_df[np.abs(hadron_df["pid"]).isin(charged_pids) & (hadron_df["pt"] > MIN_HADRON_PT)].copy()
         if jet_eta is not None and jet_phi is not None:
             dr_to_jet = delta_r(charged_particles_df["eta"], charged_particles_df["phi"], jet_eta, jet_phi)
             charged_particles_df = charged_particles_df[dr_to_jet < MAX_DR]
@@ -55,15 +106,17 @@ def load_hadron_particles(filepath, jet_eta=None, jet_phi=None):
         print(f"Error processing hadron.dat: {e}")
         return pd.DataFrame()
 
-def load_spec_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=MAX_DR, pt_min=PT_MIN, pt_max=PT_MAX):
-    """Load spec particles from dNdEtaPtdPtdPhi_Charged.dat with correct weights and pt filter, then apply cone cut if requested."""
+def load_spec_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=MAX_DR, pt_min=PT_MIN, pt_max=PT_MAX, rotate_by=None):
+    """Load spec particles from dNdEtaPtdPtdPhi_Charged.dat with weights and pt filter, then apply cone cut if requested."""
     try:
         event_charged_dat = os.path.join(filepath, "dNdEtaPtdPtdPhi_Charged.dat")
         if not os.path.exists(event_charged_dat):
             print(f"dNdEtaPtdPtdPhi_Charged.dat not found in {filepath}")
             return pd.DataFrame()
 
-        spec_data = np.loadtxt(event_charged_dat).reshape(NY, NPT, NPHI) / (HBARC**3.0)
+        spec_data = read_spec_file(event_charged_dat)
+        if rotate_by:
+            spec_data = rotate_spec_in_phi(spec_data, rotate_by)
 
         eta_width = np.empty_like(Y)
         eta_width[1:-1] = (Y[2:] - Y[:-2]) / 2.0
@@ -84,7 +137,7 @@ def load_spec_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=MAX_DR
         eta_width_flat = eta_width_grid.flatten()
         phi_width_flat = phi_width_grid.flatten()
 
-        mask = (particle_counts_flat > 0) & (pt_flat >= pt_min) & (pt_flat <= pt_max)
+        mask = (particle_counts_flat > 0) & (pt_flat > MIN_HADRON_PT) & (pt_flat >= pt_min) & (pt_flat <= pt_max)
         if not np.any(mask):
             print("No spec particles found in pt range.")
             return pd.DataFrame()
@@ -115,7 +168,7 @@ def load_newconrecom_particles(filepath, jet_eta, jet_phi, cone_radius=MAX_DR):
         newcon_path = os.path.join(filepath, "NewConRecom.dat")
         if not os.path.exists(newcon_path):
             return pd.DataFrame()
-        newcon_df = pd.read_csv(newcon_path, sep='\s+', names=["pid","px","py","pz","E","mass","x","y","z","t"], engine='python')
+        newcon_df = pd.read_csv(newcon_path, sep=r'\s+', names=["pid","px","py","pz","E","mass","x","y","z","t"], engine='python')
         if newcon_df.empty: return pd.DataFrame()
         newcon_df["pt"] = np.sqrt(newcon_df["px"]**2 + newcon_df["py"]**2)
         newcon_df["p"] = np.sqrt(newcon_df["pt"]**2 + newcon_df["pz"]**2)
@@ -126,7 +179,7 @@ def load_newconrecom_particles(filepath, jet_eta, jet_phi, cone_radius=MAX_DR):
         newcon_df.loc[valid_eta, "eta"] = 0.5 * np.log((newcon_df.loc[valid_eta, "p"] + newcon_df.loc[valid_eta, "pz"]) / p_minus_pz[valid_eta])
         newcon_df.dropna(subset=['eta'], inplace=True)
         charged_pids = [211, 321, 2212, 3222, 3112, 3312, 3334, 11, 13]
-        charged_particles_df = newcon_df[np.abs(newcon_df["pid"]).isin(charged_pids)].copy()
+        charged_particles_df = newcon_df[np.abs(newcon_df["pid"]).isin(charged_pids) & (newcon_df["pt"] > MIN_HADRON_PT)].copy()
         if cone_radius is not None:
             dr_to_jet = delta_r(charged_particles_df["eta"], charged_particles_df["phi"], jet_eta, jet_phi)
             final_df = charged_particles_df[dr_to_jet < cone_radius].copy()
@@ -140,13 +193,38 @@ def load_newconrecom_particles(filepath, jet_eta, jet_phi, cone_radius=MAX_DR):
         print(f"Error processing NewConRecom.dat: {e}")
         return pd.DataFrame()
 
-# This function is no longer needed but kept for compatibility
+def calc_event_plane(particles_df):
+    """Second-order event plane from charged particles."""
+    if particles_df.empty:
+        return 0.0
+    phi = particles_df["phi"].to_numpy()
+    weight = particles_df["weight"].to_numpy()
+    q2_x = np.sum(weight * np.cos(2 * phi))
+    q2_y = np.sum(weight * np.sin(2 * phi))
+    return map_ang_mpitopi(np.arctan2(q2_y, q2_x) / 2.0) if (q2_x != 0 or q2_y != 0) else 0.0
+
+def event_plane_of(filepath):
+    """Event plane from all charged particles of the event stored in filepath."""
+    return calc_event_plane(pd.concat([load_spec_particles(filepath, cone_radius=None),
+                                       load_newconrecom_particles(filepath, None, None, cone_radius=None)], ignore_index=True))
+
+def load_mixed_event_particles(filepath, jet_eta, jet_phi, signal_event_plane, cone_radius=MAX_DR):
+    """Charged particles of a mixed event in the jet cone, after rotating the event
+    so that its event plane matches that of the signal event."""
+    rotate_by = map_ang_mpitopi(signal_event_plane - event_plane_of(filepath))
+    spec_df = load_spec_particles(filepath, jet_eta, jet_phi, cone_radius=cone_radius, rotate_by=rotate_by)
+    newcon_df = load_newconrecom_particles(filepath, None, None, cone_radius=None)
+    if not newcon_df.empty:
+        newcon_df["phi"] = map_ang_mpitopi(newcon_df["phi"] + rotate_by)
+        newcon_df = newcon_df[delta_r(newcon_df["eta"], newcon_df["phi"], jet_eta, jet_phi) < cone_radius]
+    return pd.concat([spec_df, newcon_df], ignore_index=True)
+
 def calculate_net_parton_pt(filepath, jet_eta, jet_phi, cone_radius=MAX_DR):
     try:
         tc_inf_path = os.path.join(filepath, "tc_inf.dat")
         if not os.path.exists(tc_inf_path):
             return None
-        tc_inf_df = pd.read_csv(tc_inf_path, sep='\s+', 
+        tc_inf_df = pd.read_csv(tc_inf_path, sep=r'\s+', 
                                 names=["pid", "px", "py", "pz", "E", "x", "y", "z", "t", "cat"], 
                                 engine='python')
         if tc_inf_df.empty:
@@ -263,15 +341,17 @@ def energy_energy_correlator_pbpbpp(
         if not (os.path.exists(gamma_file) and os.path.exists(hadjet_file)):
             continue
         try:
-            gamma_df = pd.read_csv(gamma_file, sep='\s+', names=["px","py","pz","E"], engine='python')
-            hadjet_df = pd.read_csv(hadjet_file, sep='\s+', names=["jno","px","py","pz","E","eta"], engine='python')
+            gamma_df = pd.read_csv(gamma_file, sep=r'\s+', names=["px","py","pz","E"], engine='python')
+            hadjet_df = pd.read_csv(hadjet_file, sep=r'\s+', names=["jno","px","py","pz","E","eta"], engine='python')
             if len(gamma_df) == 0 or len(hadjet_df) == 0:
+                continue
+            if not event_passes_paper_selection(gamma_df, hadjet_df):
                 continue
             pp_gamma_pt = np.sqrt(gamma_df["px"][0]**2 + gamma_df["py"][0]**2)
             available_pp_events.append((pp_idx, pp_gamma_pt))
         except Exception as e:
             continue
-    print(f"Found {len(available_pp_events)} valid PP events")
+    print(f"Found {len(available_pp_events)} PP events that pass the paper selection")
     gamma_pt_bins = [(0, 500)]
     p_ch_T_cuts = [0.0, 1.0]
     delta_r_min = 0.01
@@ -369,8 +449,8 @@ def energy_energy_correlator_pbpbpp(
             print(f"Missing files for PbPb event {evt_idx}")
             continue
         try:
-            current_hadjet_df = pd.read_csv(hadjet_file, sep='\s+', names=["jet_no","px","py","pz","E","eta"], engine='python')
-            gamma_df = pd.read_csv(gamma_file, sep='\s+', names=["px","py","pz","E"], engine='python')
+            current_hadjet_df = pd.read_csv(hadjet_file, sep=r'\s+', names=["jet_no","px","py","pz","E","eta"], engine='python')
+            gamma_df = pd.read_csv(gamma_file, sep=r'\s+', names=["px","py","pz","E"], engine='python')
         except:
             print(f"Error reading files for PbPb event {evt_idx}")
             continue
@@ -383,8 +463,14 @@ def energy_energy_correlator_pbpbpp(
         jet_row = current_hadjet_df.iloc[0]
         jet_eta, jet_phi = jet_row["eta"], jet_row["phi"]
         jet_pt = jet_row["pt"]
+        if not event_passes_paper_selection(gamma_df, current_hadjet_df):
+            print(f"PbPb event {evt_idx} fails the photon/jet selection")
+            continue
+        if jet_pt / gamma_df["pt"].iloc[0] > MAX_XJG:
+            print(f"PbPb event {evt_idx} has x_jgamma > {MAX_XJG}")
+            continue
         
-        # KEY CHANGE: Use jet_pt directly instead of calculating net parton pt
+        # The quenched jet pT is matched to the photon pT in p+p
         pb_jet_pt_for_matching = jet_pt
         print(f"Using PbPb jet pT {pb_jet_pt_for_matching} for PP matching")
         
@@ -408,9 +494,9 @@ def energy_energy_correlator_pbpbpp(
         pp_path = os.path.join(pp_datapath, f"event{matched_pp_idx}")
         try:
             pp_hadjet_df = pd.read_csv(os.path.join(pp_path, "hadjet.dat"), 
-                                    sep='\s+', names=["jno","px","py","pz","E","eta"], engine='python')
+                                    sep=r'\s+', names=["jno","px","py","pz","E","eta"], engine='python')
             pp_gamma_df = pd.read_csv(os.path.join(pp_path, "gamma.dat"), 
-                                    sep='\s+', names=["px","py","pz","E"], engine='python')
+                                    sep=r'\s+', names=["px","py","pz","E"], engine='python')
             pp_hadjet_df['pt'] = np.sqrt(pp_hadjet_df["px"]**2 + pp_hadjet_df["py"]**2)
             pp_hadjet_df['phi'] = map_ang_mpitopi(np.arctan2(pp_hadjet_df["py"], pp_hadjet_df["px"]))
             pp_jet_row = pp_hadjet_df.iloc[0]
@@ -425,7 +511,7 @@ def energy_energy_correlator_pbpbpp(
         pbpb_spec_particles = load_spec_particles(pbpb_path, jet_eta, jet_phi)
         pbpb_signal_particles = pd.concat([pbpb_newcon_particles, pbpb_spec_particles], ignore_index=True)
         
-        # Select m1 and m2 from hydro background (Code 2 style)
+        # Mixed events m1 and m2 selected for this Pb+Pb event
         current_hydro_torem = evt_idx % 400
         available_events = list(set(range(400)) - {current_hydro_torem})
         selected_events = random.sample(available_events, 2)
@@ -433,20 +519,21 @@ def energy_energy_correlator_pbpbpp(
         hydro_m2_evt = evt_idx
         hydro_m1_path = os.path.join(mb_datapath, f"event{hydro_m1_evt}/m1")
         hydro_m2_path = os.path.join(mb_datapath, f"event{hydro_m2_evt}/m2")
-        hydro_m1_particles = load_spec_particles(hydro_m1_path, jet_eta, jet_phi)
-        hydro_m2_particles = load_spec_particles(hydro_m2_path, jet_eta, jet_phi)
+        signal_event_plane = event_plane_of(pbpb_path)
+        hydro_m1_particles = load_mixed_event_particles(hydro_m1_path, jet_eta, jet_phi, signal_event_plane)
+        hydro_m2_particles = load_mixed_event_particles(hydro_m2_path, jet_eta, jet_phi, signal_event_plane)
         
         rotated_hadron_particles = rotate_particles_to_match_axes(
             pp_hadron_particles, pp_jet_eta, pp_jet_phi, jet_eta, jet_phi
         )
         
-        # Use PbPb event's hydro background for PP embedding (Code 2 style)
+        # Mixed event used as the background for the embedded p+p jet
         pp_mb_evt = evt_idx
         pp_mb_path = os.path.join(mb_datapath, f"event{pp_mb_evt}/mixed")
-        pp_spec_particles = load_spec_particles(pp_mb_path, jet_eta, jet_phi)
+        pp_spec_particles = load_mixed_event_particles(pp_mb_path, jet_eta, jet_phi, signal_event_plane)
         pp_signal_particles = pd.concat([rotated_hadron_particles, pp_spec_particles], ignore_index=True)
         
-        # Use the same m1 and m2 for PP as PbPb is using (Code 2 style)
+        # The same m1 and m2 are used for the embedded p+p event
         pp_m1_particles = hydro_m1_particles.copy()
         pp_m2_particles = hydro_m2_particles.copy()
         
@@ -474,16 +561,6 @@ def energy_energy_correlator_pbpbpp(
                 'pp_m2': pp_m2_particles[pp_m2_particles["pt"] >= p_ch_T_cut],
                 'pp_spec': pp_spec_particles[pp_spec_particles["pt"] >= p_ch_T_cut]
             }
-        skip_event = False
-        for p_ch_T_cut in p_ch_T_cuts:
-            filtered = all_filtered_particles[p_ch_T_cut]
-            if (len(filtered['pbpb_signal']) < 2 or len(filtered['pbpb_hydro_m1']) < 2 or 
-                len(filtered['pbpb_newcon']) < 2 or len(filtered['pp_signal']) < 2 or 
-                len(filtered['pp_m1']) < 2):
-                skip_event = True
-                break
-        if skip_event:
-            continue
         for p_ch_T_cut in p_ch_T_cuts:
             filtered = all_filtered_particles[p_ch_T_cut]
             signal_filtered = filtered['pbpb_signal']
@@ -652,6 +729,6 @@ if __name__ == '__main__':
     pbpb_datapath  = "/home/CoLBT"
     pp_datapath    = "/home/PP"
     hydro_datapath = "/home/Hydrobackground"
-    mb_datapath = "/home/CoLBT_Minimum_Bias_Regional"
-    outfilename    = "/home/EEC_embed_parton_match_exptjpt.root"  
+    mb_datapath = "/home/EEC_paper_macros/final_paper_macros/CoLBT_Minimum_Bias_Regional_deta"  # written by m12mixed_etabase_creation.py
+    outfilename    = "/home/EEC_paper_macros/final_paper_macros/EEC_embed_parton_match_exptjpt.root"  
     energy_energy_correlator_pbpbpp(pbpb_datapath, pp_datapath, hydro_datapath, mb_datapath, outfilename, start_file=0, end_file=7999, pp_start=0, pp_end=7999)

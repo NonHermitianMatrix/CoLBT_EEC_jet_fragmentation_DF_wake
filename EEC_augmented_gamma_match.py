@@ -7,36 +7,104 @@ import os
 import random
 import traceback
 import gc
-from scipy.interpolate import UnivariateSpline
+from scipy.interpolate import make_interp_spline
+from functools import lru_cache
+from scipy.interpolate import CubicSpline
 from spec_new import *
 from const import *
 
 gROOT.SetBatch(True)
 
 MAX_DR = 0.5
+# Written by m12mixed_etabase_creation.py
+MB_DATAPATH = "/home/EEC_paper_macros/final_paper_macros/CoLBT_Minimum_Bias_Regional_deta"
 RANDOM_SEED = 22
 random.seed(RANDOM_SEED)
-np.random.seed(RANDOM_SEED) 
+np.random.seed(RANDOM_SEED)
 
 def map_ang_mpitopi(x):
-    """Maps an angle to the range [-pi, pi]. Works on scalars and numpy arrays."""
     return ((x + np.pi) % (2 * np.pi)) - np.pi
 
 def delta_r(eta1, phi1, eta2, phi2):
-    """Calculates delta_r between two sets of particles. Works on scalars and numpy arrays."""
     dphi = map_ang_mpitopi(phi1 - phi2)
     deta = eta1 - eta2
     return np.sqrt(deta**2 + dphi**2)
 
+def vec_pt_sum(df, mask):
+    if not np.any(mask):
+        return 0.0
+    px_sum = (df.loc[mask, 'pt'] * np.cos(df.loc[mask, 'phi']) * df.loc[mask, 'weight']).sum()
+    py_sum = (df.loc[mask, 'pt'] * np.sin(df.loc[mask, 'phi']) * df.loc[mask, 'weight']).sum()
+    return np.sqrt(px_sum**2 + py_sum**2)
+
+def cumsum_by_radius(dr, vals_list, radii):
+    n_r = len(radii)
+    if len(dr) == 0:
+        return [np.zeros(n_r) for _ in vals_list]
+    sort_idx = np.argsort(dr)
+    sorted_dr = dr[sort_idx]
+    cums = [np.cumsum(v[sort_idx]) for v in vals_list]
+    indices = np.searchsorted(sorted_dr, radii, side='left')
+    n = len(dr)
+    valid = indices > 0
+    capped = np.minimum(indices - 1, n - 1)
+    return [np.where(valid, c[capped], 0.0) for c in cums]
+
+# ----------------------------------------------------------------------
+# Event and particle selection of the paper (Sec. II A and Fig. 1 caption)
+# ----------------------------------------------------------------------
+MIN_GAMMA_PT = 100.0                    # pT,gamma > 100 GeV/c
+MAX_GAMMA_ETA = 1.44                    # |eta_gamma| < 1.44
+MIN_JET_PT = 50.0                       # pT,jet > 50 GeV/c
+MAX_JET_ETA = 1.6                       # |eta_jet| < 1.6
+MIN_DPHI_GAMMA_JET = 2.0 * np.pi / 3.0  # |phi_jet - phi_gamma| > 2pi/3
+MIN_HADRON_PT = 0.02                    # charged hadron pT > 20 MeV/c
+
+def passes_paper_selection(gamma_px, gamma_py, gamma_pz, jet_px, jet_py, jet_eta):
+    """True if the gamma-jet pair passes the photon, jet and back-to-back cuts of the paper."""
+    gamma_pt = np.hypot(gamma_px, gamma_py)
+    jet_pt = np.hypot(jet_px, jet_py)
+    if not (gamma_pt > MIN_GAMMA_PT and jet_pt > MIN_JET_PT):
+        return False
+    gamma_eta = np.arcsinh(gamma_pz / gamma_pt)
+    if not (np.abs(gamma_eta) < MAX_GAMMA_ETA and np.abs(jet_eta) < MAX_JET_ETA):
+        return False
+    dphi = map_ang_mpitopi(np.arctan2(jet_py, jet_px) - np.arctan2(gamma_py, gamma_px))
+    return bool(np.abs(dphi) > MIN_DPHI_GAMMA_JET)
+
+def event_passes_paper_selection(gamma_df, hadjet_df):
+    """Apply the selection to the first photon and first jet of an event."""
+    g, j = gamma_df.iloc[0], hadjet_df.iloc[0]
+    return passes_paper_selection(g["px"], g["py"], g["pz"], j["px"], j["py"], j["eta"])
+
+@lru_cache(maxsize=16)
+def read_spec_file(filename):
+    """Read dNdEtaPtdPtdPhi_Charged.dat once and keep the last few events in memory."""
+    spec = np.loadtxt(filename).reshape(NY, NPT, NPHI) / (HBARC**3.0)
+    spec.setflags(write=False)
+    return spec
+
+def rotate_spec_in_phi(spec, angle):
+    """Rotate a soft-hadron spectrum by +angle around the beam axis.
+    The rotated spectrum is evaluated on the PHI grid, so that the signal and the
+    mixed events keep the same grid, and the yield of each (eta, pT) bin is conserved."""
+    phi_ext = np.append(PHI, PHI[0] + 2.0 * np.pi)
+    spec_ext = np.concatenate((spec, spec[:, :, :1]), axis=2)
+    spline = CubicSpline(phi_ext, spec_ext, axis=2, bc_type="periodic")
+    phi_query = (PHI - angle - PHI[0]) % (2.0 * np.pi) + PHI[0]
+    rotated = np.clip(spline(phi_query), 0.0, None)
+    phi_w = np.pi * np.concatenate((gaulew48, gaulew48[::-1]))
+    old = (spec * phi_w).sum(axis=2, keepdims=True)
+    new = (rotated * phi_w).sum(axis=2, keepdims=True)
+    return rotated * np.divide(old, new, out=np.ones_like(old), where=new > 0)
 
 def load_hadron_particles(filepath, jet_eta=None, jet_phi=None):
-    """Loads charged hadrons from hadron.dat, vectorizing all calculations and filtering."""
     try:
         hadron_path = os.path.join(filepath, "hadron.dat")
         if not os.path.exists(hadron_path):
             return pd.DataFrame()
 
-        hadron_df = pd.read_csv(hadron_path, sep='\s+', names=["pid", "px","py","pz","E"], engine='python')
+        hadron_df = pd.read_csv(hadron_path, sep=r'\s+', names=["pid", "px","py","pz","E"], engine='python')
         if hadron_df.empty:
             return pd.DataFrame()
 
@@ -54,7 +122,7 @@ def load_hadron_particles(filepath, jet_eta=None, jet_phi=None):
         print(f"Found {len(hadron_df)} total particles in hadron.dat")
 
         charged_pids = [211, 321, 2212, 3222, 3112, 3312, 3334, 11, 13]
-        charged_particles_df = hadron_df[np.abs(hadron_df["pid"]).isin(charged_pids)].copy()
+        charged_particles_df = hadron_df[np.abs(hadron_df["pid"]).isin(charged_pids) & (hadron_df["pt"] > MIN_HADRON_PT)].copy()
         print(f"Selected {len(charged_particles_df)} charged particles")
 
         if jet_eta is not None and jet_phi is not None:
@@ -73,188 +141,104 @@ def load_hadron_particles(filepath, jet_eta=None, jet_phi=None):
     except Exception as e:
         print(f"Error processing hadron.dat: {e}")
         return pd.DataFrame()
-def load_spec_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=np.inf, event_plane=None):
-    """Load spec particles from dNdEtaPtdPtdPhi_Charged.dat with correct weights and pt filter, then apply cone cut if requested."""
+
+def load_spec_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=np.inf, event_plane=None, rotate_by=None):
     try:
         event_charged_dat = os.path.join(filepath, "dNdEtaPtdPtdPhi_Charged.dat")
         if not os.path.exists(event_charged_dat):
             print(f"dNdEtaPtdPtdPhi_Charged.dat not found in {filepath}")
             return pd.DataFrame()
 
-        spec_data = np.loadtxt(event_charged_dat).reshape(NY, NPT, NPHI) / (HBARC**3.0)
+        spec_data = read_spec_file(event_charged_dat)
+        if rotate_by:
+            spec_data = rotate_spec_in_phi(spec_data, rotate_by)
 
-        # Check if we should use spline method
-        use_spline = (pt_max is not None and pt_max < 500.0)
-        
-        if not use_spline:
-            # ===== ORIGINAL METHOD - COMPLETELY UNCHANGED =====
-            eta_width = np.empty_like(Y)
-            eta_width[1:-1] = (Y[2:] - Y[:-2]) / 2.0
-            eta_width[0] = (Y[1] - Y[0]) / 2.0
-            eta_width[-1] = (Y[-1] - Y[-2]) / 2.0
-            pt_width = gala15w * INVP
-            phi_width = np.pi * np.concatenate((gaulew48, gaulew48[::-1]))
+        spec_trans = spec_data.transpose(0, 2, 1).reshape(-1, NPT)
+        if np.all(spec_trans <= 0):
+            print("No spec particles found.")
+            return pd.DataFrame()
 
-            eta_grid, pt_grid, phi_grid = np.meshgrid(Y, PT, PHI, indexing='ij')
-            eta_width_grid, pt_width_grid, phi_width_grid = np.meshgrid(eta_width, pt_width, phi_width, indexing='ij')
+        integrand = spec_trans * PT
+        integrand = np.hstack((np.zeros((integrand.shape[0], 1)), integrand))
+        pt_ext = np.concatenate(([0.0], PT))
 
-            particle_counts = spec_data * eta_width_grid * pt_width_grid * phi_width_grid * pt_grid
+        bspl = make_interp_spline(pt_ext, integrand, k=3, axis=1)
+        antideriv = bspl.antiderivative()
 
-            eta_flat = eta_grid.flatten()
-            pt_flat = pt_grid.flatten()
-            phi_flat = map_ang_mpitopi(phi_grid.flatten())
-            particle_counts_flat = particle_counts.flatten()
-            eta_width_flat = eta_width_grid.flatten()
-            phi_width_flat = phi_width_grid.flatten()
-
-            # Handle pt_max=None for original method
-            if pt_max is None:
-                mask = (particle_counts_flat > 0) & (pt_flat >= pt_min)
+        pt_bin_edges = np.zeros(NPT + 1)
+        pt_bin_edges[0] = 0.0
+        for j in range(NPT):
+            if j < NPT - 1:
+                pt_bin_edges[j + 1] = (PT[j] + PT[j + 1]) / 2.0
             else:
-                mask = (particle_counts_flat > 0) & (pt_flat >= pt_min) & (pt_flat <= pt_max)
-            
-            if not np.any(mask):
-                print("No spec particles found in pt range.")
-                return pd.DataFrame()
+                pt_bin_edges[j + 1] = PT[j] + (PT[j] - PT[j - 1]) / 2.0
 
-            particles_df = pd.DataFrame({
-                "pt": pt_flat[mask],
-                "eta": eta_flat[mask],
-                "phi": phi_flat[mask],
-                "weight": particle_counts_flat[mask],
-                "eta_width": eta_width_flat[mask],
-                "phi_width": phi_width_flat[mask],
-                "source": "spec"
-            })
+        effective_pt_max = pt_ext[-1]
+        if pt_max is not None and np.isfinite(pt_max):
+            effective_pt_max = min(pt_max, pt_ext[-1])
 
-            if event_plane is not None:
-                particles_df["phi"] = map_ang_mpitopi(particles_df["phi"] - event_plane)
+        eval_pts = np.clip(pt_bin_edges, 0, effective_pt_max)
+        integrals = antideriv(eval_pts)
+        bin_counts = integrals[:, 1:] - integrals[:, :-1]
 
-            if jet_eta is not None and jet_phi is not None and cone_radius is not None:
-                dr_to_jet = delta_r(particles_df["eta"], particles_df["phi"], jet_eta, jet_phi)
-                particles_df = particles_df[dr_to_jet < cone_radius]
+        eta_w = np.empty(NY, dtype=np.float64)
+        eta_w[1:-1] = (Y[2:] - Y[:-2]) / 2.0
+        eta_w[0] = (Y[1] - Y[0]) / 2.0
+        eta_w[-1] = (Y[-1] - Y[-2]) / 2.0
 
-            total_particles = particles_df['weight'].sum()
-            cone_msg = f"within dR<{cone_radius}" if cone_radius is not None else "(no cone limit)"
-            print(f"Added {total_particles:.2f} particles (from {len(particles_df)} bins) from spec data {cone_msg}")
-            return particles_df
-        
-        else:
-            # ===== NEW SPLINE METHOD WITH PROPER INTEGRATION =====
-            
-            
-            eta_width = np.empty_like(Y)
-            eta_width[1:-1] = (Y[2:] - Y[:-2]) / 2.0
-            eta_width[0] = (Y[1] - Y[0]) / 2.0
-            eta_width[-1] = (Y[-1] - Y[-2]) / 2.0
-            phi_width = np.pi * np.concatenate((gaulew48, gaulew48[::-1]))
+        phi_w = np.pi * np.concatenate((gaulew48, gaulew48[::-1]))
 
-            eta_grid, pt_grid, phi_grid = np.meshgrid(Y, PT, PHI, indexing='ij')
-            
-            particle_counts = np.zeros_like(spec_data)
-            
-            # Calculate PT bin edges
-            pt_bin_edges = np.zeros(NPT + 1)
-            pt_bin_edges[0] = 0.0  # Start from 0
-            for j in range(NPT):
-                if j < NPT - 1:
-                    pt_bin_edges[j + 1] = (PT[j] + PT[j + 1]) / 2.0
-                else:
-                    # Last edge: extend beyond last point
-                    pt_bin_edges[j + 1] = PT[j] + (PT[j] - PT[j-1]) / 2.0
-            
-            for i_eta in range(NY):
-                for i_phi in range(NPHI):
-                    spec_vs_pt = spec_data[i_eta, :, i_phi]
-                    
-                    if np.all(spec_vs_pt == 0):
-                        continue
-                    
-                    # Create integrand: PT * spec
-                    integrand = PT * spec_vs_pt
-                    pt_extended = np.concatenate([[0], PT])
-                    integrand_extended = np.concatenate([[0], integrand])
-                    
-                    try:
-                        spl = UnivariateSpline(pt_extended, integrand_extended, k=3, s=0, ext=1)
-                        
-                        for j_pt in range(NPT):
-                            pt_bin_low = pt_bin_edges[j_pt]
-                            pt_bin_high = pt_bin_edges[j_pt + 1]
-                            
-                            # Check if this bin contributes (at least partially below pt_max)
-                            if pt_bin_low >= pt_max:
-                                continue
-                            
-                            # Adjust upper edge if it exceeds pt_max
-                            pt_bin_high_eff = min(pt_bin_high, pt_max)
-                            
-                            # Integrate spline from bin_low to bin_high_eff
-                            integrated_N = spl.integral(pt_bin_low, pt_bin_high_eff)
-                            
-                            particle_counts[i_eta, j_pt, i_phi] = (
-                                integrated_N * eta_width[i_eta] * phi_width[i_phi]
-                            )
-                        
-                        # Handle tail: integrate from last PT point (or last bin edge) to pt_max
-                        if PT[-1] < pt_max:
-                            # Find which bin contains PT[-1] or use last bin
-                            last_bin_edge = pt_bin_edges[-1]
-                            
-                            if last_bin_edge < pt_max:
-                                # Integrate tail from last_bin_edge to pt_max
-                                tail_N = spl.integral(last_bin_edge, pt_max)
-                                
-                                # Add tail contribution to the last bin
-                                particle_counts[i_eta, -1, i_phi] += (
-                                    tail_N * eta_width[i_eta] * phi_width[i_phi]
-                                )
-                                
-                    except Exception as e:
-                        # If spline fails, set to zero
-                        particle_counts[i_eta, :, i_phi] = 0.0
-                        continue
+        area_weights = (eta_w[:, None] * phi_w[None, :]).reshape(-1)
+        particle_counts = bin_counts * area_weights[:, None]
 
-            eta_flat = eta_grid.flatten()
-            pt_flat = pt_grid.flatten()
-            phi_flat = map_ang_mpitopi(phi_grid.flatten())
-            particle_counts_flat = particle_counts.flatten()
+        particle_counts_3d = particle_counts.reshape(NY, NPHI, NPT).transpose(0, 2, 1)
 
-            mask = (particle_counts_flat > 0) & (pt_flat >= pt_min) & (pt_flat <= pt_max)
-            if not np.any(mask):
-                print("No spec particles found in pt range.")
-                return pd.DataFrame()
+        eta_grid, pt_grid, phi_grid = np.meshgrid(Y, PT, PHI, indexing='ij')
 
-            particles_df = pd.DataFrame({
-                "pt": pt_flat[mask],
-                "eta": eta_flat[mask],
-                "phi": phi_flat[mask],
-                "weight": particle_counts_flat[mask],
-                "source": "spec"
-            })
+        eta_flat = eta_grid.flatten()
+        pt_flat = pt_grid.flatten()
+        phi_flat = map_ang_mpitopi(phi_grid.flatten())
+        particle_counts_flat = particle_counts_3d.flatten()
 
-            if event_plane is not None:
-                particles_df["phi"] = map_ang_mpitopi(particles_df["phi"] - event_plane)
+        mask = (particle_counts_flat > 0) & (pt_flat > MIN_HADRON_PT) & (pt_flat >= pt_min)
+        if pt_max is not None and np.isfinite(pt_max):
+            mask &= (pt_flat <= pt_max)
 
-            if jet_eta is not None and jet_phi is not None and cone_radius is not None:
-                dr_to_jet = delta_r(particles_df["eta"], particles_df["phi"], jet_eta, jet_phi)
-                particles_df = particles_df[dr_to_jet < cone_radius]
+        if not np.any(mask):
+            print("No spec particles found in pt range.")
+            return pd.DataFrame()
 
-            total_particles = particles_df['weight'].sum()
-            cone_msg = f"within dR<{cone_radius}" if cone_radius is not None else "(no cone limit)"
-            print(f"Added {total_particles:.2f} particles (from {len(particles_df)} bins) from spec data {cone_msg} [spline integral]")
-            return particles_df
+        particles_df = pd.DataFrame({
+            "pt": pt_flat[mask],
+            "eta": eta_flat[mask],
+            "phi": phi_flat[mask],
+            "weight": particle_counts_flat[mask],
+            "source": "spec"
+        })
+
+        if event_plane is not None:
+            particles_df["phi"] = map_ang_mpitopi(particles_df["phi"] - event_plane)
+
+        if jet_eta is not None and jet_phi is not None and cone_radius is not None:
+            dr_to_jet = delta_r(particles_df["eta"], particles_df["phi"], jet_eta, jet_phi)
+            particles_df = particles_df[dr_to_jet < cone_radius]
+
+        total_particles = particles_df['weight'].sum()
+        cone_msg = f"within dR<{cone_radius}" if cone_radius is not None else "(no cone limit)"
+        print(f"Added {total_particles:.2f} particles (from {len(particles_df)} bins) from spec data {cone_msg} [spline integral]")
+        return particles_df
+
     except Exception as e:
         print(f"Error processing spec data: {e}")
         return pd.DataFrame()
+
 def load_newconrecom_particles(filepath, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None):
-    """Loads charged particles from NewConRecom.dat, vectorized."""
     try:
         newcon_path = os.path.join(filepath, "NewConRecom.dat")
         if not os.path.exists(newcon_path):
             return pd.DataFrame()
 
-        newcon_df = pd.read_csv(newcon_path, sep='\s+', names=["pid","px","py","pz","E","mass","x","y","z","t"], engine='python')
+        newcon_df = pd.read_csv(newcon_path, sep=r'\s+', names=["pid","px","py","pz","E","mass","x","y","z","t"], engine='python')
         if newcon_df.empty: return pd.DataFrame()
 
         newcon_df["pt"] = np.sqrt(newcon_df["px"]**2 + newcon_df["py"]**2)
@@ -268,22 +252,22 @@ def load_newconrecom_particles(filepath, jet_eta=None, jet_phi=None, cone_radius
         newcon_df.dropna(subset=['eta'], inplace=True)
 
         charged_pids = [211, 321, 2212, 3222, 3112, 3312, 3334, 11, 13]
-        charged_particles_df = newcon_df[np.abs(newcon_df["pid"]).isin(charged_pids)].copy()
+        charged_particles_df = newcon_df[np.abs(newcon_df["pid"]).isin(charged_pids) & (newcon_df["pt"] > MIN_HADRON_PT)].copy()
         print(f"Found {len(charged_particles_df)} charged particles in NewConRecom.dat")
-        
+
         if event_plane is not None:
             charged_particles_df["phi"] = map_ang_mpitopi(charged_particles_df["phi"] - event_plane)
-        
+
         if jet_eta is not None and jet_phi is not None and cone_radius is not None:
             dr_to_jet = delta_r(charged_particles_df["eta"], charged_particles_df["phi"], jet_eta, jet_phi)
             final_df = charged_particles_df[dr_to_jet < cone_radius].copy()
         else:
-            final_df = charged_particles_df.copy() # No cone filter
+            final_df = charged_particles_df.copy()
 
         final_df["source"] = "newcon"
         final_df["weight"] = 1.0
         final_cols = ["pt", "eta", "phi", "source", "weight"]
-        
+
         cone_msg = f"within dR<{cone_radius}" if cone_radius is not None else "(no cone limit)"
         print(f"Added {len(final_df)} particles from NewConRecom.dat {cone_msg}")
         return final_df[final_cols]
@@ -291,45 +275,56 @@ def load_newconrecom_particles(filepath, jet_eta=None, jet_phi=None, cone_radius
     except Exception as e:
         print(f"Error processing NewConRecom.dat: {e}")
         return pd.DataFrame()
-    
+
+def load_particles_for_event_plane(filepath):
+    """All charged particles of an event, unrotated."""
+    return pd.concat([load_spec_particles(filepath), load_newconrecom_particles(filepath)], ignore_index=True)
+
 def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None, pt_min=None, pt_max=None):
-    """Loads particles from CoLBT_Minimum_Bias for m1, m2, or mixed events."""
     try:
-        base_path = os.path.join("./CoLBT_Minimum_Bias_Regional", f"event{event_idx}", particle_type)
-        
-        spec_df = load_spec_particles(base_path, jet_eta=None, jet_phi=None, cone_radius=None, 
-                                     pt_min=pt_min if pt_min is not None else 0.0, 
-                                     pt_max=pt_max if pt_max is not None else np.inf, 
-                                     event_plane=None)
-        
+        base_path = os.path.join(MB_DATAPATH, f"event{event_idx}", particle_type)
+
+        # Rotate the mixed event so that its own event plane matches that of the signal event
+        rotate_by = None
+        if event_plane is not None:
+            own_plane = calc_event_plane(load_particles_for_event_plane(base_path))
+            rotate_by = map_ang_mpitopi(event_plane - own_plane)
+
+        spec_df = load_spec_particles(base_path, jet_eta=None, jet_phi=None, cone_radius=None,
+                                     pt_min=pt_min if pt_min is not None else 0.0,
+                                     pt_max=pt_max if pt_max is not None else np.inf,
+                                     event_plane=None, rotate_by=rotate_by)
+
         newcon_df = load_newconrecom_particles(base_path, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None)
-        
+        if rotate_by and not newcon_df.empty:
+            newcon_df["phi"] = map_ang_mpitopi(newcon_df["phi"] + rotate_by)
+
         if newcon_df is not None and not newcon_df.empty:
             if pt_min is not None:
                 newcon_df = newcon_df[newcon_df["pt"] >= pt_min]
             if pt_max is not None:
                 newcon_df = newcon_df[newcon_df["pt"] <= pt_max]
-        
+
         if particle_type in ["m1", "m2"]:
             if not spec_df.empty:
                 spec_df["source"] = f"spec_{particle_type}"
             if not newcon_df.empty:
                 newcon_df["source"] = f"newcon_{particle_type}"
-        
+
         combined_df = pd.concat([spec_df, newcon_df], ignore_index=True)
-        
+
         if combined_df.empty:
             return pd.DataFrame()
-        
+
         if event_plane is not None:
             combined_df["phi"] = map_ang_mpitopi(combined_df["phi"] - event_plane)
-        
+
         if jet_eta is not None and jet_phi is not None and cone_radius is not None:
             dr_to_jet = delta_r(combined_df["eta"], combined_df["phi"], jet_eta, jet_phi)
             final_df = combined_df[dr_to_jet < cone_radius].copy()
         else:
             final_df = combined_df.copy()
-        
+
         total_particles = final_df['weight'].sum()
         cone_msg = f"within dR<{cone_radius}" if cone_radius is not None else "(no cone limit)"
         print(f"Added {total_particles:.2f} particles (from {len(final_df)} entries) from CoLBT {particle_type} {cone_msg}")
@@ -338,46 +333,44 @@ def load_colbt_mixed_particles(event_idx, particle_type, jet_eta=None, jet_phi=N
     except Exception as e:
         print(f"Error processing CoLBT {particle_type} for event {event_idx}: {e}")
         return pd.DataFrame()
-        
+
 def calc_event_plane(particles_df):
-    """Calculate event plane angle from particles."""
     if particles_df.empty:
         return 0.0
-    
+
     phi = particles_df["phi"].to_numpy()
     weight = particles_df["weight"].to_numpy()
-    
+
     q2_x = np.sum(weight * np.cos(2 * phi))
     q2_y = np.sum(weight * np.sin(2 * phi))
-    
+
     return map_ang_mpitopi(np.arctan2(q2_y, q2_x) / 2.0) if (q2_x != 0 or q2_y != 0) else 0.0
 
 
 def get_histogram_weights_vectorized(hist, deta_array, dphi_array):
-    """Get weights from ROOT histogram using truly vectorized operations."""
     if hist is None:
         return np.ones_like(deta_array)
-    
+
     nx = hist.GetNbinsX()
     ny = hist.GetNbinsY()
     xmin = hist.GetXaxis().GetXmin()
     xmax = hist.GetXaxis().GetXmax()
     ymin = hist.GetYaxis().GetXmin()
     ymax = hist.GetYaxis().GetXmax()
-    
+
     ix = ((deta_array - xmin) * nx / (xmax - xmin)).astype(np.int32)
     iy = ((dphi_array - ymin) * ny / (ymax - ymin)).astype(np.int32)
-    
+
     ix = np.clip(ix, 0, nx - 1)
     iy = np.clip(iy, 0, ny - 1)
-    
+
     hist_array = np.zeros((nx, ny))
     for i in range(nx):
         for j in range(ny):
             hist_array[i, j] = hist.GetBinContent(i+1, j+1)
-    
+
     weights = hist_array[ix, iy]
-    
+
     return weights
 
 
@@ -389,13 +382,14 @@ def get_weights_from_np_hist(hist_info, deta_array, dphi_array):
     nx, ny = hist_info["nx"], hist_info["ny"]
     xmin, xmax = hist_info["xmin"], hist_info["xmax"]
     ymin, ymax = hist_info["ymin"], hist_info["ymax"]
-    
+
     ix = np.clip(((deta_array - xmin) * nx / (xmax - xmin)).astype(np.int32), 0, nx - 1)
     iy = np.clip(((dphi_array - ymin) * ny / (ymax - ymin)).astype(np.int32), 0, ny - 1)
-    
+
     weights = h_np[ix, iy]
-    
+
     return weights
+
 def select_equal_particles(df1, df2):
     if df1.empty or df2.empty:
         return df1.copy(), df2.copy()
@@ -404,7 +398,7 @@ def select_equal_particles(df1, df2):
         return df1.copy(), df2.copy()
     elif n1 > n2:
         return df1.sample(n=n2, random_state=RANDOM_SEED).copy(), df2.copy()
-    else: # n2 > n1
+    else:
         return df1.copy(), df2.sample(n=n1, random_state=RANDOM_SEED).copy()
 
 def rotate_particles_to_match_axes(particles_df, old_axis_eta, old_axis_phi, new_axis_eta, new_axis_phi):
@@ -418,18 +412,21 @@ def rotate_particles_to_match_axes(particles_df, old_axis_eta, old_axis_phi, new
     return rotated_df
 
 def find_matching_pp_event(pb_gamma_pt, available_pp_events):
-    """Finds a matching pp event within a 5% pT tolerance."""
     tolerance = 0.05 * pb_gamma_pt
     for i, (pp_idx, pp_gamma_pt_val) in enumerate(available_pp_events):
         if abs(pp_gamma_pt_val - pb_gamma_pt) < tolerance:
             return i, pp_idx, pp_gamma_pt_val
     return -1, -1, None
 
+def find_zero_crossing(radii, values):
+    for i in range(len(values) - 1):
+        if values[i] * values[i + 1] < 0:
+            r1, r2 = radii[i], radii[i + 1]
+            v1, v2 = values[i], values[i + 1]
+            return r1 - v1 * (r2 - r1) / (v2 - v1)
+    return -1.0
+
 def _fill_eec_self_pairs(particles_df, jet_pt, jet_eta, jet_phi, hist_dict, active_pt_bins, p_ch_T_cut, n_exponents, delta_r_max, ratio_hist_info=None):
-    """
-    Calculates EEC for pairs within a single particle set.
-    Modifies weights of individual m1/m2 particles based on their separation from the jet axis before pairing.
-    """
     if len(particles_df) < 2 or jet_pt < 1e-6: return
 
     pt = particles_df["pt"].to_numpy(dtype=np.float64)
@@ -443,12 +440,9 @@ def _fill_eec_self_pairs(particles_df, jet_pt, jet_eta, jet_phi, hist_dict, acti
     if ratio_hist_info is not None:
         m1m2_mask = (source == "spec_m1") | (source == "spec_m2") | (source == "newcon_m1") | (source == "newcon_m2")
         if np.any(m1m2_mask):
-            
             deta_to_jet = eta[m1m2_mask] - jet_eta
             dphi_to_jet = map_ang_mpitopi(phi[m1m2_mask] - jet_phi)
-            
             correction_factors = get_weights_from_np_hist(ratio_hist_info, deta_to_jet, dphi_to_jet)
-            
             w_modified[m1m2_mask] *= correction_factors
 
     n = len(pt)
@@ -459,11 +453,11 @@ def _fill_eec_self_pairs(particles_df, jet_pt, jet_eta, jet_phi, hist_dict, acti
     if not np.any(mask): return
 
     dr = dr[mask]
-    
-    pt1, pt2 = pt[i][mask], pt[j][mask]
-    w1, w2 = w_modified[i][mask], w_modified[j][mask] 
 
-    base_weight = w1 * w2 
+    pt1, pt2 = pt[i][mask], pt[j][mask]
+    w1, w2 = w_modified[i][mask], w_modified[j][mask]
+
+    base_weight = w1 * w2
     pt_prod_term = (pt1 * pt2) / (jet_pt**2)
 
     for n_exp in n_exponents:
@@ -473,12 +467,8 @@ def _fill_eec_self_pairs(particles_df, jet_pt, jet_eta, jet_phi, hist_dict, acti
             hist = hist_dict.get(key)
             if hist:
                 hist.FillN(len(dr), dr, pair_weight)
-                
+
 def _fill_eec_cross_pairs(df1, df2, jet_pt, jet_eta, jet_phi, hist_dict, active_pt_bins, p_ch_T_cut, n_exponents, delta_r_max, ratio_hist_info=None):
-    """
-    Calculates EEC for pairs between two different particle sets.
-    Modifies weights of individual m1/m2 particles based on their separation from the jet axis before pairing.
-    """
     if df1.empty or df2.empty or jet_pt < 1e-6: return
 
     pt1 = df1["pt"].to_numpy(dtype=np.float64)
@@ -486,7 +476,7 @@ def _fill_eec_cross_pairs(df1, df2, jet_pt, jet_eta, jet_phi, hist_dict, active_
     phi1 = df1["phi"].to_numpy(dtype=np.float64)
     w1 = df1.get("weight", pd.Series(np.ones_like(pt1), index=df1.index)).to_numpy(dtype=np.float64)
     source1 = df1.get("source", pd.Series(["unknown"]*len(pt1), index=df1.index)).to_numpy()
-    
+
     w1_modified = w1.copy()
     if ratio_hist_info is not None:
         m1m2_mask1 = (source1 == "spec_m1") | (source1 == "spec_m2") | (source1 == "newcon_m1") | (source1 == "newcon_m2")
@@ -519,10 +509,10 @@ def _fill_eec_cross_pairs(df1, df2, jet_pt, jet_eta, jet_phi, hist_dict, active_
 
     pt1_pairs = np.broadcast_to(pt1[:, None], (len(pt1), len(pt2))).flatten()[mask]
     pt2_pairs = np.broadcast_to(pt2[None, :], (len(pt1), len(pt2))).flatten()[mask]
-    
+
     w1_pairs = np.broadcast_to(w1_modified[:, None], (len(pt1), len(pt2))).flatten()[mask]
     w2_pairs = np.broadcast_to(w2_modified[None, :], (len(pt1), len(pt2))).flatten()[mask]
-    
+
     base_weight = w1_pairs * w2_pairs
     pt_prod_term = (pt1_pairs * pt2_pairs) / (jet_pt**2)
 
@@ -533,45 +523,46 @@ def _fill_eec_cross_pairs(df1, df2, jet_pt, jet_eta, jet_phi, hist_dict, active_
             hist = hist_dict.get(key)
             if hist:
                 hist.FillN(len(dr), dr, pair_weight)
-                
+
 def save_checkpoint(hists, jet_counts, checkpoint_file, event_idx):
-    """Save current histogram state to a checkpoint file."""
     try:
+        saved_dir = ROOT.gDirectory.GetDirectory("")
         checkpoint = ROOT.TFile(checkpoint_file, "RECREATE")
         checkpoint.cd()
-        
-        # Save event index
+
         event_tree = ROOT.TTree("checkpoint", "checkpoint")
         evt_idx = np.array([event_idx], dtype=np.int32)
         event_tree.Branch("event_idx", evt_idx, "event_idx/I")
         event_tree.Fill()
         event_tree.Write()
-        
-        # Save histograms
+
         for prefix, hist_dict in hists.items():
             dir_name = prefix.replace("_", "/")
             dirs = dir_name.split("/")
             current_dir = checkpoint
-            
+
             for d in dirs:
                 if not current_dir.GetDirectory(d):
                     current_dir.mkdir(d)
                 current_dir = current_dir.GetDirectory(d)
-                
+
             current_dir.cd()
             for key, hist in hist_dict.items():
                 if hist:
                     hist.Write()
-                    
+
         checkpoint.cd()
         jet_counts[0].Write("pbpb_jet_counts")
         jet_counts[1].Write("pp_jet_counts")
-        
+
         checkpoint.Close()
+        if saved_dir:
+            saved_dir.cd()
         print(f"  [Checkpoint saved at event {event_idx}]")
-        
+
     except Exception as e:
         print(f"  Warning: Failed to save checkpoint: {e}")
+
 def energy_energy_correlator_pbpbpp(
     pbpb_datapath, pp_datapath, hydro_datapath, outfilename,
     start_file, end_file, pp_start, pp_end
@@ -581,29 +572,35 @@ def energy_energy_correlator_pbpbpp(
     for pp_idx in range(pp_start, pp_end):
         pp_path = os.path.join(pp_datapath, f"event{pp_idx}")
         gamma_file = os.path.join(pp_path, "gamma.dat")
-        if not os.path.exists(gamma_file): continue
+        hadjet_file = os.path.join(pp_path, "hadjet.dat")
+        if not (os.path.exists(gamma_file) and os.path.exists(hadjet_file)): continue
         try:
-            gamma_df = pd.read_csv(gamma_file, sep='\s+', names=["px","py","pz","E"], engine='python')
-            if not gamma_df.empty:
+            gamma_df = pd.read_csv(gamma_file, sep=r'\s+', names=["px","py","pz","E"], engine='python')
+            hadjet_df = pd.read_csv(hadjet_file, sep=r'\s+', names=["jno","px","py","pz","E","eta"], engine='python')
+            if not gamma_df.empty and not hadjet_df.empty and event_passes_paper_selection(gamma_df, hadjet_df):
                 pp_gamma_pt = np.sqrt(gamma_df["px"][0]**2 + gamma_df["py"][0]**2)
                 available_pp_events.append((pp_idx, pp_gamma_pt))
         except Exception:
             continue
-    print(f"Found {len(available_pp_events)} valid PP events with photon data.")
+    print(f"Found {len(available_pp_events)} PP events that pass the paper selection.")
 
     gamma_pt_bins = [(0, 500)]
     p_ch_T_cuts = [0.0]
-    n_exponents = [0, 1]
+    n_exponents = [1]
     delta_r_min, delta_r_max, n_bins = 0.01, 1.0, 40
     delta_r_bins = np.logspace(np.log10(delta_r_min), np.log10(delta_r_max), n_bins + 1)
-    deta_bins, deta_min, deta_max = 70, -4.0, 4.0
-    dphi_bins, dphi_min, dphi_max = 70, -np.pi, np.pi
-    cone2_radii = np.arange(0.0, 1.3, 0.05)
+    deta_bins, deta_min, deta_max = 50, -4.0, 4.0
+    dphi_bins, dphi_min, dphi_max = 50, -np.pi, np.pi
+    cone2_radii = np.arange(0.0, 1.8, 0.05)
+    n_r = len(cone2_radii)
+    Rj = 0.5
+
+    max_residual_along_gamma = 10.0  # GeV/c, Sec. III
 
     hists = {}
-    deta_dphi_hists = {} 
-    pt_tracking_stats = {} 
-    
+    deta_dphi_hists = {}
+    pt_tracking_stats = {}
+
     prefixes = ["pbpb_signal", "pbpb_sm1", "pbpb_m1m1", "pbpb_m1m2", "pbpb_spec_m1", "pbpb_newcon_cone", "pp_signal", "pp_sm1", "pp_m1m1", "pp_m1m2", "pp_hadron_cone"]
     for prefix in prefixes:
         hists[prefix] = {}
@@ -624,7 +621,26 @@ def energy_energy_correlator_pbpbpp(
             h_mixed = ROOT.TH2D(f"h_deta_dphi_mixed_jetpt{pt_min}to{pt_max}_pch{p_cut}", f"Mixed #Delta#eta vs #Delta#phi (pT {pt_min}-{pt_max}, p_ch>{p_cut});#Delta#eta;#Delta#phi", deta_bins, deta_min, deta_max, dphi_bins, dphi_min, dphi_max)
             h_mixed.Sumw2()
             deta_dphi_hists[key] = {"signal": h_signal, "mixed": h_mixed}
-            pt_tracking_stats[key] = {'n_events': 0, 'jet_pt_sum': 0.0, 'pt_sig_c1_sum': 0.0, 'pt_mix_c1_sum': 0.0, 'pt_sig_c2_sum': np.zeros_like(cone2_radii, dtype=float), 'pt_mix_c2_sum': np.zeros_like(cone2_radii, dtype=float)}
+            pt_tracking_stats[key] = {
+                'n_events': 0,
+                'jet_pt_sum': 0.0,
+                'pdep_x_sum': 0.0, 'pdep_y_sum': 0.0,
+                'px_sig_c1_sum': 0.0, 'py_sig_c1_sum': 0.0,
+                'px_mix_c1_sum': 0.0, 'py_mix_c1_sum': 0.0,
+                'pt_sig_c1_sum': 0.0, 'pt_mix_c1_sum': 0.0,
+                'n_sig_c1_sum': 0.0, 'n_mix_c1_sum': 0.0,
+                'px_sig_c2_sum': np.zeros(n_r), 'py_sig_c2_sum': np.zeros(n_r),
+                'px_mix_c2_sum': np.zeros(n_r), 'py_mix_c2_sum': np.zeros(n_r),
+                'pt_sig_c2_sum': np.zeros(n_r), 'pt_mix_c2_sum': np.zeros(n_r),
+                'n_sig_c2_sum': np.zeros(n_r), 'n_mix_c2_sum': np.zeros(n_r),
+                'min_rmag_radii': [],
+                'abs_dpx_near_sum': 0.0,
+                'abs_dpy_near_sum': 0.0,
+                'abs_dpx_far_sum': np.zeros(n_r),
+                'abs_dpy_far_sum': np.zeros(n_r),
+                'abs_pdep_x_sum': 0.0,
+                'abs_pdep_y_sum': 0.0,
+            }
 
     n_pt_bins = len(gamma_pt_bins)
     pbpb_jet_counts = ROOT.TH1D("pbpb_jet_counts", "PbPb Jet Counts", n_pt_bins, 0, n_pt_bins)
@@ -633,43 +649,58 @@ def energy_energy_correlator_pbpbpp(
         pbpb_jet_counts.GetXaxis().SetBinLabel(i+1, f"{pt_min}-{pt_max} GeV")
         pp_jet_counts.GetXaxis().SetBinLabel(i+1, f"{pt_min}-{pt_max} GeV")
 
-    # ---
-    # --- PHASE 1: Fill Deta-Dphi and Pt Tracking Stats
-    # ---
+    phase1_passed_events = set()
+
     print("\n--- Starting Phase 1: Accumulating Correlation Data ---")
     for evt_idx in range(start_file, end_file):
         print(f"\n--- Phase 1: Processing event {evt_idx} ---")
         pbpb_path = os.path.join(pbpb_datapath, f"event{evt_idx}")
-        colbt_mixed_path = os.path.join("./CoLBT_Minimum_Bias_Regional", f"event{evt_idx}")
+        colbt_mixed_path = os.path.join(MB_DATAPATH, f"event{evt_idx}")
         if not os.path.isdir(colbt_mixed_path):
             print(f"Mixed event directory not found for event {evt_idx}. Skipping.")
             continue
 
         try:
-            hadjet_df = pd.read_csv(os.path.join(pbpb_path, "hadjet.dat"), sep='\s+', names=["jet_no","px","py","pz","E","eta"], engine='python')
-            gamma_df = pd.read_csv(os.path.join(pbpb_path, "gamma.dat"), sep='\s+', names=["px","py","pz","E"], engine='python')
+            hadjet_df = pd.read_csv(os.path.join(pbpb_path, "hadjet.dat"), sep=r'\s+', names=["jet_no","px","py","pz","E","eta"], engine='python')
+            gamma_df = pd.read_csv(os.path.join(pbpb_path, "gamma.dat"), sep=r'\s+', names=["px","py","pz","E"], engine='python')
             if hadjet_df.empty or gamma_df.empty: continue
+            if not event_passes_paper_selection(gamma_df, hadjet_df):
+                print(f"  Event {evt_idx} fails the photon/jet selection. Skipping.")
+                continue
         except Exception as e:
             print(f"Could not read files for PbPb event {evt_idx}: {e}")
             continue
 
-        all_particles_for_ep = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=None, event_plane=None)
+        all_spec_for_ep = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=np.inf, event_plane=None)
+        all_newcon_for_ep = load_newconrecom_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None)
+        all_particles_for_ep = pd.concat([all_spec_for_ep, all_newcon_for_ep], ignore_index=True)
         event_plane = calc_event_plane(all_particles_for_ep)
 
         jet_row = hadjet_df.iloc[0]
         jet_pt = np.sqrt(jet_row["px"]**2+jet_row["py"]**2)
         jet_eta = jet_row["eta"]
         jet_phi_raw = map_ang_mpitopi(np.arctan2(jet_row["py"],jet_row["px"]))
-        jet_phi = map_ang_mpitopi(jet_phi_raw - event_plane)  
+        jet_phi = map_ang_mpitopi(jet_phi_raw - event_plane)
         pb_gamma_pt = np.sqrt(gamma_df["px"].iloc[0]**2 + gamma_df["py"].iloc[0]**2)
         active_pt_bins = [(pt_min, pt_max) for pt_min, pt_max in gamma_pt_bins if pt_min <= pb_gamma_pt < pt_max]
         if not active_pt_bins: continue
 
-        all_particles_for_ep = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=None, event_plane=None)
-        event_plane = calc_event_plane(all_particles_for_ep)
+        gamma_px_raw = gamma_df["px"].iloc[0]
+        gamma_py_raw = gamma_df["py"].iloc[0]
+        jet_px_raw = jet_row["px"]
+        jet_py_raw = jet_row["py"]
+        cos_ep = np.cos(event_plane)
+        sin_ep = np.sin(event_plane)
+        gamma_px_rot = gamma_px_raw * cos_ep + gamma_py_raw * sin_ep
+        gamma_py_rot = -gamma_px_raw * sin_ep + gamma_py_raw * cos_ep
+        jet_px_rot = jet_px_raw * cos_ep + jet_py_raw * sin_ep
+        jet_py_rot = -jet_px_raw * sin_ep + jet_py_raw * cos_ep
+        pdep_x = gamma_px_rot - jet_px_rot
+        pdep_y = gamma_py_rot - jet_py_rot
 
-        all_particles_for_ep = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=None, event_plane=None)
-        event_plane = calc_event_plane(all_particles_for_ep)
+        # Unit vector along the photon axis
+        ugamma_x = gamma_px_rot / pb_gamma_pt
+        ugamma_y = gamma_py_rot / pb_gamma_pt
 
         pbpb_spec_all_df = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=4.0, event_plane=event_plane)
         pbpb_newcon_all_df = load_newconrecom_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=event_plane)
@@ -678,425 +709,405 @@ def energy_energy_correlator_pbpbpp(
             pbpb_spec_all_df = pd.concat([pbpb_spec_all_df, pbpb_newcon_all_df], ignore_index=True)
         pp_mixed_all_particles_df = load_colbt_mixed_particles(evt_idx, "mixed", jet_eta=None, jet_phi=None, cone_radius=None, event_plane=event_plane, pt_min=0, pt_max=4.0)
 
+        cone2_eta = jet_eta
+        cone2_phi = map_ang_mpitopi(jet_phi + np.pi)
+
+        if not pbpb_spec_all_df.empty:
+            s_pt = pbpb_spec_all_df["pt"].values
+            s_eta = pbpb_spec_all_df["eta"].values
+            s_phi = pbpb_spec_all_df["phi"].values
+            s_w = pbpb_spec_all_df["weight"].values
+            s_cos = np.cos(s_phi)
+            s_sin = np.sin(s_phi)
+            s_dr_c1 = delta_r(s_eta, s_phi, jet_eta, jet_phi)
+            s_dr_c2 = delta_r(s_eta, s_phi, cone2_eta, cone2_phi)
+        else:
+            s_pt = s_eta = s_phi = s_w = np.empty(0)
+
+        if not pp_mixed_all_particles_df.empty:
+            m_pt = pp_mixed_all_particles_df["pt"].values
+            m_eta = pp_mixed_all_particles_df["eta"].values
+            m_phi = pp_mixed_all_particles_df["phi"].values
+            m_w = pp_mixed_all_particles_df["weight"].values
+            m_cos = np.cos(m_phi)
+            m_sin = np.sin(m_phi)
+            m_dr_c1 = delta_r(m_eta, m_phi, jet_eta, jet_phi)
+            m_dr_c2 = delta_r(m_eta, m_phi, cone2_eta, cone2_phi)
+        else:
+            m_pt = m_eta = m_phi = m_w = np.empty(0)
+
         for p_cut in p_ch_T_cuts:
             pbpb_signal_all_f = pbpb_spec_all_df[pbpb_spec_all_df["pt"] >= p_cut] if not pbpb_spec_all_df.empty else pd.DataFrame()
             pp_mixed_all_f = pp_mixed_all_particles_df[pp_mixed_all_particles_df["pt"] >= p_cut] if not pp_mixed_all_particles_df.empty else pd.DataFrame()
-            
+
             for pt_min_bin, pt_max_bin in active_pt_bins:
                 key = (pt_min_bin, pt_max_bin, p_cut)
                 hists_for_bin = deta_dphi_hists.get(key)
-                if not pbpb_signal_all_f.empty:
-                    hists_for_bin["signal"].FillN(len(pbpb_signal_all_f), pbpb_signal_all_f["eta"].to_numpy() - jet_eta, map_ang_mpitopi(pbpb_signal_all_f["phi"].to_numpy() - jet_phi), pbpb_signal_all_f["weight"].to_numpy())
-                if not pp_mixed_all_f.empty:
-                    hists_for_bin["mixed"].FillN(len(pp_mixed_all_f), pp_mixed_all_f["eta"].to_numpy() - jet_eta, map_ang_mpitopi(pp_mixed_all_f["phi"].to_numpy() - jet_phi), pp_mixed_all_f["weight"].to_numpy())
-                
+
                 stats = pt_tracking_stats[key]
                 if p_cut == p_ch_T_cuts[0]:
-                    stats['n_events'] += 1; stats['jet_pt_sum'] += jet_pt
-                # Cone 1
-                if not pbpb_signal_all_f.empty: stats['pt_sig_c1_sum'] += (pbpb_signal_all_f.loc[delta_r(pbpb_signal_all_f["eta"], pbpb_signal_all_f["phi"], jet_eta, jet_phi) < MAX_DR, 'pt'] * pbpb_signal_all_f.loc[delta_r(pbpb_signal_all_f["eta"], pbpb_signal_all_f["phi"], jet_eta, jet_phi) < MAX_DR, 'weight']).sum()
-                if not pp_mixed_all_f.empty: stats['pt_mix_c1_sum'] += (pp_mixed_all_f.loc[delta_r(pp_mixed_all_f["eta"], pp_mixed_all_f["phi"], jet_eta, jet_phi) < MAX_DR, 'pt'] * pp_mixed_all_f.loc[delta_r(pp_mixed_all_f["eta"], pp_mixed_all_f["phi"], jet_eta, jet_phi) < MAX_DR, 'weight']).sum()
-                # Cone 2
-                cone2_center_eta, cone2_center_phi = jet_eta, map_ang_mpitopi(jet_phi + np.pi)
-                if not pbpb_signal_all_f.empty:
-                    dr_c2_base = delta_r(pbpb_signal_all_f["eta"], pbpb_signal_all_f["phi"], cone2_center_eta, cone2_center_phi)
-                    for i, r in enumerate(cone2_radii): stats['pt_sig_c2_sum'][i] += (pbpb_signal_all_f.loc[dr_c2_base < r, 'pt'] * pbpb_signal_all_f.loc[dr_c2_base < r, 'weight']).sum()
-                if not pp_mixed_all_f.empty:
-                    dr_c2_base = delta_r(pp_mixed_all_f["eta"], pp_mixed_all_f["phi"], cone2_center_eta, cone2_center_phi)
-                    for i, r in enumerate(cone2_radii): stats['pt_mix_c2_sum'][i] += (pp_mixed_all_f.loc[dr_c2_base < r, 'pt'] * pp_mixed_all_f.loc[dr_c2_base < r, 'weight']).sum()
+                    stats['n_events'] += 1
+                    stats['jet_pt_sum'] += jet_pt
+                    stats['pdep_x_sum'] += pdep_x
+                    stats['pdep_y_sum'] += pdep_y
+                    stats['abs_pdep_x_sum'] += abs(pdep_x)
+                    stats['abs_pdep_y_sum'] += abs(pdep_y)
 
-    print("\n--- Processing Phase 1 Data and Performing Cutout Analysis ---")
-    outfile = ROOT.TFile(outfilename, "RECREATE")
+                px_sig_c1_evt = 0.0
+                py_sig_c1_evt = 0.0
+                px_mix_c1_evt = 0.0
+                py_mix_c1_evt = 0.0
+                px_sig_c2_evt = np.zeros(n_r)
+                py_sig_c2_evt = np.zeros(n_r)
+                px_mix_c2_evt = np.zeros(n_r)
+                py_mix_c2_evt = np.zeros(n_r)
+
+                if len(s_pt) > 0:
+                    sm = s_pt >= p_cut
+                    if np.any(sm):
+                        fs_pt = s_pt[sm]; fs_w = s_w[sm]
+                        fs_cos = s_cos[sm]; fs_sin = s_sin[sm]
+                        fs_px_w = fs_pt * fs_cos * fs_w
+                        fs_py_w = fs_pt * fs_sin * fs_w
+                        fs_pt_w = fs_pt * fs_w
+                        fs_dr_c1 = s_dr_c1[sm]
+                        fs_dr_c2 = s_dr_c2[sm]
+
+                        mc1 = fs_dr_c1 < MAX_DR
+                        px_sig_c1_evt = np.sum(fs_px_w[mc1])
+                        py_sig_c1_evt = np.sum(fs_py_w[mc1])
+                        stats['px_sig_c1_sum'] += px_sig_c1_evt
+                        stats['py_sig_c1_sum'] += py_sig_c1_evt
+                        stats['pt_sig_c1_sum'] += np.sum(fs_pt_w[mc1])
+                        stats['n_sig_c1_sum'] += np.sum(fs_w[mc1])
+
+                        res = cumsum_by_radius(fs_dr_c2, [fs_px_w, fs_py_w, fs_pt_w, fs_w], cone2_radii)
+                        px_sig_c2_evt = res[0].copy()
+                        py_sig_c2_evt = res[1].copy()
+                        stats['px_sig_c2_sum'] += res[0]
+                        stats['py_sig_c2_sum'] += res[1]
+                        stats['pt_sig_c2_sum'] += res[2]
+                        stats['n_sig_c2_sum'] += res[3]
+
+                if len(m_pt) > 0:
+                    mm = m_pt >= p_cut
+                    if np.any(mm):
+                        fm_pt = m_pt[mm]; fm_w = m_w[mm]
+                        fm_cos = m_cos[mm]; fm_sin = m_sin[mm]
+                        fm_px_w = fm_pt * fm_cos * fm_w
+                        fm_py_w = fm_pt * fm_sin * fm_w
+                        fm_pt_w = fm_pt * fm_w
+                        fm_dr_c1 = m_dr_c1[mm]
+                        fm_dr_c2 = m_dr_c2[mm]
+
+                        mc1 = fm_dr_c1 < MAX_DR
+                        px_mix_c1_evt = np.sum(fm_px_w[mc1])
+                        py_mix_c1_evt = np.sum(fm_py_w[mc1])
+                        stats['px_mix_c1_sum'] += px_mix_c1_evt
+                        stats['py_mix_c1_sum'] += py_mix_c1_evt
+                        stats['pt_mix_c1_sum'] += np.sum(fm_pt_w[mc1])
+                        stats['n_mix_c1_sum'] += np.sum(fm_w[mc1])
+
+                        res = cumsum_by_radius(fm_dr_c2, [fm_px_w, fm_py_w, fm_pt_w, fm_w], cone2_radii)
+                        px_mix_c2_evt = res[0].copy()
+                        py_mix_c2_evt = res[1].copy()
+                        stats['px_mix_c2_sum'] += res[0]
+                        stats['py_mix_c2_sum'] += res[1]
+                        stats['pt_mix_c2_sum'] += res[2]
+                        stats['n_mix_c2_sum'] += res[3]
+
+                dpx_near = px_sig_c1_evt - px_mix_c1_evt
+                dpy_near = py_sig_c1_evt - py_mix_c1_evt
+                dpx_away = px_sig_c2_evt - px_mix_c2_evt
+                dpy_away = py_sig_c2_evt - py_mix_c2_evt
+                rx = gamma_px_rot + jet_px_rot + dpx_near + dpx_away
+                ry = gamma_py_rot + jet_py_rot + dpy_near + dpy_away
+
+                # R_away of this event: the radius that best balances the vector sum
+                rmag_evt = np.sqrt(rx**2 + ry**2)
+                idx_min = np.argmin(rmag_evt)
+                # Component of the vector sum along the photon axis, at that radius
+                rpar_val = np.abs(rx[idx_min] * ugamma_x + ry[idx_min] * ugamma_y)
+
+                if rpar_val < max_residual_along_gamma:
+                    stats['min_rmag_radii'].append(cone2_radii[idx_min])
+
+                    phase1_passed_events.add(evt_idx)
+
+                    if not pbpb_signal_all_f.empty:
+                        hists_for_bin["signal"].FillN(len(pbpb_signal_all_f), pbpb_signal_all_f["eta"].to_numpy() - jet_eta, map_ang_mpitopi(pbpb_signal_all_f["phi"].to_numpy() - jet_phi), pbpb_signal_all_f["weight"].to_numpy())
+                    if not pp_mixed_all_f.empty:
+                        hists_for_bin["mixed"].FillN(len(pp_mixed_all_f), pp_mixed_all_f["eta"].to_numpy() - jet_eta, map_ang_mpitopi(pp_mixed_all_f["phi"].to_numpy() - jet_phi), pp_mixed_all_f["weight"].to_numpy())
+
+                    stats['abs_dpx_near_sum'] += abs(dpx_near)
+                    stats['abs_dpy_near_sum'] += abs(dpy_near)
+                    stats['abs_dpx_far_sum'] += np.abs(dpx_away)
+                    stats['abs_dpy_far_sum'] += np.abs(dpy_away)
+                else:
+                    print(f"  Event {evt_idx}: |r| along gamma = {rpar_val:.2f} GeV >= {max_residual_along_gamma} GeV, skipping event")
+
+    print("\n--- Processing Phase 1 Data ---")
     
+    print(f"Phase 1 passed events: {len(phase1_passed_events)}")
+    outfile = ROOT.TFile(outfilename, "RECREATE")
+
     optimal_radii = {}
 
-    print("\n--- Cone Pt Control Analysis Results & Optimal Radii Determination ---")
+    print("\n--- Method of r determination: Per-event min |r| — Optimal Radius Determination ---")
+    print("    Per event: compute |r|(R) = sqrt(rx^2 + ry^2) at each R_away")
+    print("    Only events with |r| along the photon axis < 10 GeV/c at that radius are included")
+    print("    Find R_away that minimizes |r| for each event")
+    print("    Optimal radius = mean of per-event optimal radii")
     for (pt_min, pt_max, p_cut), stats in pt_tracking_stats.items():
         n_events = stats['n_events']
         if n_events == 0: continue
-        print(f"\n>>> Analysis for Jet pT: {pt_min}-{pt_max} GeV, Charged pT > {p_cut} GeV (N_events = {n_events})")
+
+        avg_jet_pt = stats['jet_pt_sum'] / n_events
+        avg_pdep_x = stats['pdep_x_sum'] / n_events
+        avg_pdep_y = stats['pdep_y_sum'] / n_events
+        avg_pdep_mag = np.sqrt(avg_pdep_x**2 + avg_pdep_y**2)
+
+        px_sig_avg_c1 = stats['px_sig_c1_sum'] / n_events
+        py_sig_avg_c1 = stats['py_sig_c1_sum'] / n_events
+        px_mix_avg_c1 = stats['px_mix_c1_sum'] / n_events
+        py_mix_avg_c1 = stats['py_mix_c1_sum'] / n_events
         pt_sig_avg_c1 = stats['pt_sig_c1_sum'] / n_events
         pt_mix_avg_c1 = stats['pt_mix_c1_sum'] / n_events
-        pt_ctr = abs(pt_sig_avg_c1 - pt_mix_avg_c1)
-        print(f"      - Control Value |pt_sig_avg - pt_mix_avg| = {pt_ctr:.4f}")
+
+        px_diff_c1 = px_sig_avg_c1 - px_mix_avg_c1
+        py_diff_c1 = py_sig_avg_c1 - py_mix_avg_c1
+        pt_diff_c1 = pt_sig_avg_c1 - pt_mix_avg_c1
+
+        px_sig_avg_c2 = stats['px_sig_c2_sum'] / n_events
+        py_sig_avg_c2 = stats['py_sig_c2_sum'] / n_events
+        px_mix_avg_c2 = stats['px_mix_c2_sum'] / n_events
+        py_mix_avg_c2 = stats['py_mix_c2_sum'] / n_events
         pt_sig_avg_c2 = stats['pt_sig_c2_sum'] / n_events
         pt_mix_avg_c2 = stats['pt_mix_c2_sum'] / n_events
-        pt_ctr_c2 = np.abs(pt_sig_avg_c2 - pt_mix_avg_c2)
-        best_idx = np.argmin(np.abs(pt_ctr_c2 - pt_ctr))
-        best_radius = cone2_radii[best_idx]
+        n_sig_avg_c2  = stats['n_sig_c2_sum']  / n_events
+        n_mix_avg_c2  = stats['n_mix_c2_sum']  / n_events
+
+        px_diff_c2 = px_sig_avg_c2 - px_mix_avg_c2
+        py_diff_c2 = py_sig_avg_c2 - py_mix_avg_c2
+        pt_diff_c2 = pt_sig_avg_c2 - pt_mix_avg_c2
+
+        min_rmag_radii = stats['min_rmag_radii']
+        if len(min_rmag_radii) > 0:
+            best_radius = np.mean(min_rmag_radii)
+        else:
+            best_radius = 0.0
         optimal_radii[(pt_min, pt_max, p_cut)] = best_radius
-        print(f"    >>> BEST MATCH FOUND: Optimal Away-Side Radius = {best_radius:.2f}")
 
-    print("\nProcessing and saving delta eta/phi histograms...")
+        print(f"\n>>> Analysis for Jet pT: {pt_min}-{pt_max} GeV, "
+              f"Charged pT > {p_cut} GeV (N_events = {n_events})")
+        print(f"    Average jet pT: {avg_jet_pt:.4f} GeV")
+        print(f"    Average p_dep (vector): px={avg_pdep_x:.4f}  "
+              f"py={avg_pdep_y:.4f}  |p_dep|={avg_pdep_mag:.4f} GeV")
+        print(f"    Sum |pdep_x| = {stats['abs_pdep_x_sum']:.4f}  "
+              f"Sum |pdep_y| = {stats['abs_pdep_y_sum']:.4f}")
+        print(f"    Near-side (R<{MAX_DR}):")
+        print(f"      Vector avg: Δpx={px_diff_c1:.4f}  Δpy={py_diff_c1:.4f}  "
+              f"ΔpT={pt_diff_c1:.4f}")
+        print(f"      Sum |Δpx_near| = {stats['abs_dpx_near_sum']:.4f}  "
+              f"Sum |Δpy_near| = {stats['abs_dpy_near_sum']:.4f}")
+
+        print(f"    Method 2 — Per-event min |r| radius:")
+        if len(min_rmag_radii) > 0:
+            print(f"      N events selected: {len(min_rmag_radii)}")
+            print(f"      Mean:   {np.mean(min_rmag_radii):.4f}")
+            print(f"      Std:    {np.std(min_rmag_radii):.4f}")
+            print(f"      Median: {np.median(min_rmag_radii):.4f}")
+        else:
+            print(f"      No events available for radius determination")
+        print(f"    >>> OPTIMAL AWAY-SIDE RADIUS = {best_radius:.4f}")
+
+    print("\nComputing augmentation factor rho (Eqs. 9 and 10) using away-side yields...")
     ratio_hist_dir = outfile.mkdir("ratio_histograms")
-    sub_diff_dir = ratio_hist_dir.mkdir("signal_minus_mixed")
-    sub_ratio_dir = ratio_hist_dir.mkdir("2_minus_signal_over_mixed")
-   
-    print("\nPerforming away-side cutout, translation, and compression...")
-    cutout_dir = outfile.mkdir("AwaySideAnalysis")
-    translated_dir = cutout_dir.mkdir("TranslatedCutouts")
-    compressed_dir = cutout_dir.mkdir("CompressedCutouts")
 
-    for i, (pt_min, pt_max) in enumerate(gamma_pt_bins):
+    compressed_ratio_histograms = {}
+
+    for i_bin, (pt_min, pt_max) in enumerate(gamma_pt_bins):
         key_for_nevents = (pt_min, pt_max, p_ch_T_cuts[0])
         n_events = pt_tracking_stats.get(key_for_nevents, {}).get('n_events', 0)
         if n_events == 0: continue
-        
+
         for p_cut in p_ch_T_cuts:
             key = (pt_min, pt_max, p_cut)
-            R_opt = optimal_radii.get(key)
-            if R_opt is None: continue
+            R_away = optimal_radii.get(key)
+            if R_away is None or R_away < 1e-6:
+                continue
 
-            print(f"  Processing cutouts for pT {pt_min}-{pt_max}, p_ch>{p_cut} with R_opt={R_opt:.2f}")
+            print(f"  Computing rho for pT {pt_min}-{pt_max}, p_ch>{p_cut} with R_away={R_away:.2f}")
 
             hists_for_bin = deta_dphi_hists.get(key)
-            h_signal = hists_for_bin["signal"]
-            h_mixed = hists_for_bin["mixed"]
-            
-            h_subtracted = h_signal.Clone(f"h_subtracted_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-            h_subtracted.Add(h_mixed, -1.0)
-            
-            h_ratio = h_signal.Clone(f"h_ratio_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-            h_ratio.Divide(h_mixed)
-            h_2_minus_ratio = h_signal.Clone(f"h_2_minus_ratio_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-            h_2_minus_ratio.Reset()
-            for ix in range(1, h_ratio.GetNbinsX() + 1):
-                for iy in range(1, h_ratio.GetNbinsY() + 1):
-                    if h_mixed.GetBinContent(ix, iy) > 0:
-                        h_2_minus_ratio.SetBinContent(ix, iy, 2.0 - h_ratio.GetBinContent(ix, iy))
-            
-            sub_diff_dir.cd(); h_subtracted.Write()
-            sub_ratio_dir.cd(); h_2_minus_ratio.Write()
+            h_S = hists_for_bin["signal"]
+            h_MU = hists_for_bin["mixed"]
 
-            source_hists = {
-                "subtracted": h_subtracted,
-                "2_minus_ratio": h_2_minus_ratio
+            nx = h_S.GetNbinsX()
+            ny = h_S.GetNbinsY()
+            x_axis = h_S.GetXaxis()
+            y_axis = h_S.GetYaxis()
+
+            S_np = np.array([[h_S.GetBinContent(ix, iy)
+                             for iy in range(1, ny + 1)]
+                             for ix in range(1, nx + 1)], dtype=np.float64)
+
+            MU_np = np.array([[h_MU.GetBinContent(ix, iy)
+                              for iy in range(1, ny + 1)]
+                              for ix in range(1, nx + 1)], dtype=np.float64)
+
+            deta_centers = np.array([x_axis.GetBinCenter(ix) for ix in range(1, nx + 1)])
+            dphi_centers = np.array([y_axis.GetBinCenter(iy) for iy in range(1, ny + 1)])
+
+            scale = Rj / R_away
+
+            # Eq. (10): A = 1 + sum over away-side bins of (1 - Y_S / Y_MU).
+            # Each away-side bin is shifted by pi, rescaled by Rj/R_away and shared among the
+            # near-side bins that it overlaps, in proportion to the overlapping area.
+            rho_np = np.ones((nx, ny), dtype=np.float64)
+
+            S_err2_np = np.array([[h_S.GetBinError(ix, iy)**2
+                                for iy in range(1, ny + 1)]
+                                for ix in range(1, nx + 1)], dtype=np.float64)
+
+            MU_err2_np = np.array([[h_MU.GetBinError(ix, iy)**2
+                                    for iy in range(1, ny + 1)]
+                                    for ix in range(1, nx + 1)], dtype=np.float64)
+
+            deficit_sum = np.zeros((nx, ny), dtype=np.float64)
+            deficit_err2_sum = np.zeros((nx, ny), dtype=np.float64)
+
+            x_edges = np.linspace(x_axis.GetXmin(), x_axis.GetXmax(), nx + 1)
+            y_edges = np.linspace(y_axis.GetXmin(), y_axis.GetXmax(), ny + 1)
+            half_dx = 0.5 * scale * (x_edges[1] - x_edges[0])
+            half_dy = 0.5 * scale * (y_edges[1] - y_edges[0])
+
+            for ix_a in range(nx):
+                for iy_a in range(ny):
+                    deta_a = deta_centers[ix_a]
+                    dphi_a = dphi_centers[iy_a]
+
+                    dphi_offset = map_ang_mpitopi(dphi_a - np.pi)
+                    deta_near = deta_a * scale
+                    dphi_near = dphi_offset * scale
+
+                    if np.sqrt(deta_near**2 + dphi_near**2) > Rj:
+                        continue
+
+                    S_val, MU_val = S_np[ix_a, iy_a], MU_np[ix_a, iy_a]
+                    if MU_val <= 0:
+                        continue
+                    deficit = 1.0 - S_val / MU_val
+                    deficit_err2 = (S_err2_np[ix_a, iy_a] / MU_val**2
+                                    + S_val**2 * MU_err2_np[ix_a, iy_a] / MU_val**4)
+
+                    # Fraction of the rescaled away-side bin inside each near-side bin
+                    frac_x = np.clip(np.minimum(x_edges[1:], deta_near + half_dx)
+                                     - np.maximum(x_edges[:-1], deta_near - half_dx), 0.0, None) / (2.0 * half_dx)
+                    frac_y = np.clip(np.minimum(y_edges[1:], dphi_near + half_dy)
+                                     - np.maximum(y_edges[:-1], dphi_near - half_dy), 0.0, None) / (2.0 * half_dy)
+                    overlap = np.outer(frac_x, frac_y)
+                    deficit_sum += overlap * deficit
+                    deficit_err2_sum += overlap**2 * deficit_err2
+
+            rho_err_np = np.zeros((nx, ny), dtype=np.float64)
+
+            for ix_c1 in range(nx):
+                for iy_c1 in range(ny):
+                    deta_c1 = deta_centers[ix_c1]
+                    dphi_c1 = dphi_centers[iy_c1]
+
+                    if np.sqrt(deta_c1**2 + dphi_c1**2) > Rj:
+                        rho_np[ix_c1, iy_c1] = 1.0
+                        rho_err_np[ix_c1, iy_c1] = 0.0
+                        continue
+
+                    rho_np[ix_c1, iy_c1] = 1.0 + deficit_sum[ix_c1, iy_c1]
+                    rho_err_np[ix_c1, iy_c1] = np.sqrt(deficit_err2_sum[ix_c1, iy_c1])
+
+            h_rho = ROOT.TH2D(
+                f"h_rho_jetpt{pt_min}to{pt_max}_pch{p_cut}",
+                f"Augmentation factor A(h) (Eqs. 9, 10);#Delta#eta;#Delta#phi",
+                nx, x_axis.GetXmin(), x_axis.GetXmax(),
+                ny, y_axis.GetXmin(), y_axis.GetXmax()
+            )
+            h_rho.Sumw2()
+            for ix in range(nx):
+                for iy in range(ny):
+                    h_rho.SetBinContent(ix + 1, iy + 1, rho_np[ix, iy])
+                    h_rho.SetBinError(ix + 1, iy + 1, rho_err_np[ix, iy])
+
+            ratio_hist_dir.cd()
+            h_rho.Write()
+            h_S.Write()
+            h_MU.Write()
+            outfile.cd()
+            
+            compressed_ratio_histograms[key] = {
+                "array": rho_np,
+                "nx": nx, "ny": ny,
+                "xmin": x_axis.GetXmin(), "xmax": x_axis.GetXmax(),
+                "ymin": y_axis.GetXmin(), "ymax": y_axis.GetXmax()
             }
 
-            for name, h_source in source_hists.items():
-                N_phi_bins = h_source.GetNbinsY()
-                phi_shift_bins = N_phi_bins // 2
+            print(f"    Saved rho histogram for pT {pt_min}-{pt_max}, p_ch>{p_cut}")
 
-                h_shifted_full = h_source.Clone(f"h_{name}_shifted_full_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-                h_shifted_full.Reset() 
-                h_shifted_full.SetTitle(f"Full Pi Shift of {name};#Delta#eta;#Delta#phi")
-                
-                for ix in range(1, h_source.GetNbinsX() + 1):
-                    for iy_source in range(1, N_phi_bins + 1):
-                        iy_dest = (iy_source - 1 + phi_shift_bins) % N_phi_bins + 1
-                        
-                        content = h_source.GetBinContent(ix, iy_source)
-                        error = h_source.GetBinError(ix, iy_source)
-                        
-                        h_shifted_full.SetBinContent(ix, iy_dest, content)
-                        h_shifted_full.SetBinError(ix, iy_dest, error)
-
-                h_cutout = h_shifted_full.Clone(f"h_{name}_translated_cutout_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-                h_cutout.SetTitle(f"Translated Cutout of {name} (R < {R_opt:.2f});#Delta#eta;#Delta#phi")
-
-                for ix in range(1, h_cutout.GetNbinsX() + 1):
-                    for iy in range(1, h_cutout.GetNbinsY() + 1):
-                        d_eta = h_cutout.GetXaxis().GetBinCenter(ix)
-                        d_phi = h_cutout.GetYaxis().GetBinCenter(iy)
-                       
-                        if np.sqrt(d_eta**2 + d_phi**2) > R_opt:
-                            h_cutout.SetBinContent(ix, iy, 0)
-                            h_cutout.SetBinError(ix, iy, 0)
-                
-                translated_dir.cd()
-                h_cutout.Write()
-                h_cutout.ProjectionX(f"h_{name}_cutout_projX_jetpt{pt_min}to{pt_max}_pch{p_cut}").Write()
-                h_cutout.ProjectionY(f"h_{name}_cutout_projY_jetpt{pt_min}to{pt_max}_pch{p_cut}").Write()
-
-                N_eta_bins = h_cutout.GetNbinsX()
-                # N_phi_bins is already defined
-
-                h_compressed = ROOT.TH2D(
-                    f"h_{name}_compressed_jetpt{pt_min}to{pt_max}_pch{p_cut}",
-                    f"Compressed Cutout of {name} (R=0.5);#Delta#eta;#Delta#phi",
-                    N_eta_bins, -4, 4,  
-                    N_phi_bins, -np.pi, np.pi
-                )
-                h_compressed.Sumw2()
-
-                compression_factor = 0.5 / R_opt  
-
-                for ix in range(1, N_eta_bins + 1):
-                    for iy in range(1, N_phi_bins + 1):
-                        
-                        eta_low = h_compressed.GetXaxis().GetBinLowEdge(ix)
-                        eta_high = h_compressed.GetXaxis().GetBinUpEdge(ix)
-                        phi_low = h_compressed.GetYaxis().GetBinLowEdge(iy)
-                        phi_high = h_compressed.GetYaxis().GetBinUpEdge(iy)
-
-                        eta_low_orig = eta_low / compression_factor
-                        eta_high_orig = eta_high / compression_factor
-                        phi_low_orig = phi_low / compression_factor
-                        phi_high_orig = phi_high / compression_factor
-
-                        sum_excess = 0.0
-                        for jx in range(1, h_cutout.GetNbinsX() + 1):
-                            eta_center = h_cutout.GetXaxis().GetBinCenter(jx)
-                            if eta_center < eta_low_orig or eta_center >= eta_high_orig:
-                                continue
-                            for jy in range(1, h_cutout.GetNbinsY() + 1):
-                                phi_center = h_cutout.GetYaxis().GetBinCenter(jy)
-                                if phi_center < phi_low_orig or phi_center >= phi_high_orig:
-                                    continue
-                                val = h_cutout.GetBinContent(jx, jy)
-                                sum_excess += (val - 1.0)
-                        h_compressed.SetBinContent(ix, iy, 1.0 + sum_excess)
-                        
-                        h_compressed.SetBinError(ix, iy, 0.0)
-                
-                if name == "2_minus_ratio":
-                    print(f"    -> Filling empty (zero) bins with 1.0 in compressed 2-minus-ratio histogram...")
-                    
-                    for ix in range(1, h_compressed.GetNbinsX() + 1):
-                        for iy in range(1, h_compressed.GetNbinsY() + 1):
-                            
-                            if h_compressed.GetBinContent(ix, iy) == 0.0:
-                                
-                                h_compressed.SetBinContent(ix, iy, 1.0)
-                                
-                                h_compressed.SetBinError(ix, iy, 0.0)
-            
-
-                
-                if name == "2_minus_ratio":  
-                    
-                    if "compressed_ratio_histograms" not in locals():
-                        compressed_ratio_histograms = {}
-                    
-                    h_signal_orig = hists_for_bin["signal"]
-                    h_mixed_orig = hists_for_bin["mixed"]
-                    
-                    h_signal_shifted = h_signal_orig.Clone(f"h_signal_shifted_temp")
-                    h_mixed_shifted = h_mixed_orig.Clone(f"h_mixed_shifted_temp")
-                    
-                    N_phi_bins_temp = h_signal_orig.GetNbinsY()
-                    phi_shift_bins_temp = N_phi_bins_temp // 2
-                    
-                    for ix in range(1, h_signal_orig.GetNbinsX() + 1):
-                        for iy_source in range(1, N_phi_bins_temp + 1):
-                            iy_dest = (iy_source - 1 + phi_shift_bins_temp) % N_phi_bins_temp + 1
-                            h_signal_shifted.SetBinContent(ix, iy_dest, h_signal_orig.GetBinContent(ix, iy_source))
-                            h_signal_shifted.SetBinError(ix, iy_dest, h_signal_orig.GetBinError(ix, iy_source))
-                    
-                    for ix in range(1, h_mixed_orig.GetNbinsX() + 1):
-                        for iy_source in range(1, N_phi_bins_temp + 1):
-                            iy_dest = (iy_source - 1 + phi_shift_bins_temp) % N_phi_bins_temp + 1
-                            h_mixed_shifted.SetBinContent(ix, iy_dest, h_mixed_orig.GetBinContent(ix, iy_source))
-                            h_mixed_shifted.SetBinError(ix, iy_dest, h_mixed_orig.GetBinError(ix, iy_source))
-                    
-                    h_signal_cutout = h_signal_shifted.Clone(f"h_signal_cutout_temp")
-                    h_mixed_cutout = h_mixed_shifted.Clone(f"h_mixed_cutout_temp")
-                    
-                    for ix in range(1, h_signal_cutout.GetNbinsX() + 1):
-                        for iy in range(1, h_signal_cutout.GetNbinsY() + 1):
-                            d_eta = h_signal_cutout.GetXaxis().GetBinCenter(ix)
-                            d_phi = h_signal_cutout.GetYaxis().GetBinCenter(iy)
-                            if np.sqrt(d_eta**2 + d_phi**2) > R_opt:
-                                h_signal_cutout.SetBinContent(ix, iy, 0)
-                                h_signal_cutout.SetBinError(ix, iy, 0)
-                                h_mixed_cutout.SetBinContent(ix, iy, 0)
-                                h_mixed_cutout.SetBinError(ix, iy, 0)
-                    
-                    N_eta_bins = h_signal_cutout.GetNbinsX()
-                    N_phi_bins = h_signal_cutout.GetNbinsY()
-                    
-                    h_signal_compressed = ROOT.TH2D(
-                        f"h_signal_compressed_temp",
-                        f"Compressed Signal (R=0.5)",
-                        N_eta_bins, -4, 4,
-                        N_phi_bins, -np.pi, np.pi
-                    )
-                    h_mixed_compressed = ROOT.TH2D(
-                        f"h_mixed_compressed_temp",
-                        f"Compressed Mixed (R=0.5)",
-                        N_eta_bins, -4, 4,
-                        N_phi_bins, -np.pi, np.pi
-                    )
-                    
-                    compression_factor = 0.5 / R_opt
-                    
-                    for ix in range(1, N_eta_bins + 1):
-                        for iy in range(1, N_phi_bins + 1):
-                            eta_low = h_signal_compressed.GetXaxis().GetBinLowEdge(ix)
-                            eta_high = h_signal_compressed.GetXaxis().GetBinUpEdge(ix)
-                            phi_low = h_signal_compressed.GetYaxis().GetBinLowEdge(iy)
-                            phi_high = h_signal_compressed.GetYaxis().GetBinUpEdge(iy)
-                            
-                            eta_low_orig = eta_low / compression_factor
-                            eta_high_orig = eta_high / compression_factor
-                            phi_low_orig = phi_low / compression_factor
-                            phi_high_orig = phi_high / compression_factor
-                            
-                            sum_signal = 0.0
-                            sum_mixed = 0.0
-                            
-                            for jx in range(1, h_signal_cutout.GetNbinsX() + 1):
-                                eta_center = h_signal_cutout.GetXaxis().GetBinCenter(jx)
-                                if eta_center < eta_low_orig or eta_center >= eta_high_orig:
-                                    continue
-                                for jy in range(1, h_signal_cutout.GetNbinsY() + 1):
-                                    phi_center = h_signal_cutout.GetYaxis().GetBinCenter(jy)
-                                    if phi_center < phi_low_orig or phi_center >= phi_high_orig:
-                                        continue
-                                    sum_signal += h_signal_cutout.GetBinContent(jx, jy)
-                                    sum_mixed += h_mixed_cutout.GetBinContent(jx, jy)
-                            
-                            h_signal_compressed.SetBinContent(ix, iy, sum_signal)
-                            h_mixed_compressed.SetBinContent(ix, iy, sum_mixed)
-                            
-                    h_ratio_compressed = h_signal_compressed.Clone(f"h_ratio_compressed_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-                    h_ratio_compressed.SetTitle(f"2 - Signal/Mixed Compressed Ratio (R<0.5 forced);#Delta#eta;#Delta#phi")
-                    
-                    for ix in range(1, h_ratio_compressed.GetNbinsX() + 1):
-                        for iy in range(1, h_ratio_compressed.GetNbinsY() + 1):
-                            signal_val = h_signal_compressed.GetBinContent(ix, iy)
-                            mixed_val = h_mixed_compressed.GetBinContent(ix, iy)
-                            
-                            if mixed_val > 0:
-                                ratio = (signal_val / mixed_val)
-                                h_ratio_compressed.SetBinContent(ix, iy, 2.0 - ratio)
-                            else:
-                                h_ratio_compressed.SetBinContent(ix, iy, 1.0)
-
-                    print(f"    -> Forcing weights outside R=0.5 cone to 1.0 for pT {pt_min}-{pt_max}, p_ch>{p_cut}")
-                    for ix in range(1, h_ratio_compressed.GetNbinsX() + 1):
-                        for iy in range(1, h_ratio_compressed.GetNbinsY() + 1):
-                            d_eta = h_ratio_compressed.GetXaxis().GetBinCenter(ix)
-                            d_phi = h_ratio_compressed.GetYaxis().GetBinCenter(iy)
-                            
-                            if np.sqrt(d_eta**2 + d_phi**2) > 0.5:
-                                h_ratio_compressed.SetBinContent(ix, iy, 1.0)
-                                h_ratio_compressed.SetBinError(ix, iy, 0.0) 
-                   
-                    
-                    compressed_dir.cd()
-                    h_ratio_compressed.Write()
-                    
-                    nx = h_ratio_compressed.GetNbinsX()
-                    ny = h_ratio_compressed.GetNbinsY()
-                    
-                    hist_np = np.array([[h_ratio_compressed.GetBinContent(ix, iy) 
-                                       for iy in range(1, ny + 1)] 
-                                       for ix in range(1, nx + 1)], dtype=np.float64)
-                    
-                    x_axis = h_ratio_compressed.GetXaxis()
-                    y_axis = h_ratio_compressed.GetYaxis()
-                    
-                    hist_info = {
-                        "array": hist_np,
-                        "nx": nx, "ny": ny,
-                        "xmin": x_axis.GetXmin(), "xmax": x_axis.GetXmax(),
-                        "ymin": y_axis.GetXmin(), "ymax": y_axis.GetXmax()
-                    }
-                    
-                    compressed_ratio_histograms[key] = hist_info                   
-                if name == "2_minus_ratio":
-                    
-                    h_signal_orig = hists_for_bin["signal"]
-                    h_mixed_orig = hists_for_bin["mixed"]
-                    
-                    h_mixed_corrected = h_mixed_orig.Clone(f"h_mixed_corrected_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-                    h_mixed_corrected.SetTitle(f"Mixed * Ratio;#Delta#eta;#Delta#phi")
-                    
-                    for ix in range(1, h_mixed_corrected.GetNbinsX() + 1):
-                        for iy in range(1, h_mixed_corrected.GetNbinsY() + 1):
-                            
-                            eta_center = h_mixed_corrected.GetXaxis().GetBinCenter(ix)
-                            phi_center = h_mixed_corrected.GetYaxis().GetBinCenter(iy)
-                            
-                            compressed_bin_x = h_compressed.GetXaxis().FindBin(eta_center)
-                            compressed_bin_y = h_compressed.GetYaxis().FindBin(phi_center)
-                            
-                            ratio_value = h_compressed.GetBinContent(compressed_bin_x, compressed_bin_y)
-                            
-                            original_content = h_mixed_corrected.GetBinContent(ix, iy)
-                            original_error = h_mixed_corrected.GetBinError(ix, iy)
-                            
-                            h_mixed_corrected.SetBinContent(ix, iy, original_content * ratio_value)
-                            h_mixed_corrected.SetBinError(ix, iy, original_error * ratio_value)
-                    
-                    h_corrected_final = h_signal_orig.Clone(f"h_corrected_final_jetpt{pt_min}to{pt_max}_pch{p_cut}")
-                    h_corrected_final.SetTitle(f"Signal - (Mixed * Ratio);#Delta#eta;#Delta#phi")
-                    h_corrected_final.Add(h_mixed_corrected, -1.0)
-                    
-                    corrected_dir = outfile.Get("CorrectedHistograms")
-                    if not corrected_dir:
-                        corrected_dir = outfile.mkdir("CorrectedHistograms")
-                    corrected_dir.cd()
-                    
-                    h_mixed_corrected.Write()
-                    h_corrected_final.Write()
-                    
-                    h_corrected_final.ProjectionX(f"h_corrected_final_projX_jetpt{pt_min}to{pt_max}_pch{p_cut}").Write()
-                    h_corrected_final.ProjectionY(f"h_corrected_final_projY_jetpt{pt_min}to{pt_max}_pch{p_cut}").Write()
-                
-                
-                   
-                    
-                compressed_dir.cd()  
-                h_compressed.Write()
-                h_compressed.ProjectionX(f"h_{name}_compressed_projX_jetpt{pt_min}to{pt_max}_pch{p_cut}").Write()
-                h_compressed.ProjectionY(f"h_{name}_compressed_projY_jetpt{pt_min}to{pt_max}_pch{p_cut}").Write()
- 
-    # ---
-    # --- PHASE 2: Get PP events and perform EEC Calculation
-    # ---
     print("\n--- Starting Phase 2: EEC Calculation ---")
+    outfile.cd()
     processed_pb_events, processed_pp_events = 0, 0
     available_pp_events_for_loop2 = list(available_pp_events)
-    
+
     for evt_idx in range(start_file, end_file):
         try:
             print(f"\n--- Phase 2: Processing event {evt_idx} ---")
-            
+
+            if evt_idx not in phase1_passed_events:
+                print(f"  Skipping event {evt_idx}: did not pass Phase 1 selection")
+                continue
+
             if processed_pb_events > 0 and processed_pb_events % 10 == 0:
                 gc.collect()
                 print(f"  [Memory cleanup performed after {processed_pb_events} events]")
-            
+
             pbpb_path = os.path.join(pbpb_datapath, f"event{evt_idx}")
-            colbt_mixed_path = os.path.join("./CoLBT_Minimum_Bias_Regional", f"event{evt_idx}")
-            
+            colbt_mixed_path = os.path.join(MB_DATAPATH, f"event{evt_idx}")
+
             if not os.path.isdir(pbpb_path):
                 print(f"  Warning: PbPb path not found: {pbpb_path}")
                 continue
-                
+
             if not os.path.isdir(colbt_mixed_path):
                 print(f"  Warning: Mixed event directory not found: {colbt_mixed_path}")
                 continue
 
             hadjet_file = os.path.join(pbpb_path, "hadjet.dat")
             gamma_file = os.path.join(pbpb_path, "gamma.dat")
-            
+
             if not os.path.exists(hadjet_file) or not os.path.exists(gamma_file):
                 print(f"  Warning: Missing hadjet.dat or gamma.dat for event {evt_idx}")
                 continue
 
             try:
-                hadjet_df = pd.read_csv(hadjet_file, sep='\s+', names=["jet_no","px","py","pz","E","eta"], engine='python')
-                gamma_df = pd.read_csv(gamma_file, sep='\s+', names=["px","py","pz","E"], engine='python')
-                
+                hadjet_df = pd.read_csv(hadjet_file, sep=r'\s+', names=["jet_no","px","py","pz","E","eta"], engine='python')
+                gamma_df = pd.read_csv(gamma_file, sep=r'\s+', names=["px","py","pz","E"], engine='python')
+
                 if hadjet_df.empty or gamma_df.empty:
                     print(f"  Warning: Empty hadjet or gamma data for event {evt_idx}")
                     continue
-                    
+
                 if len(hadjet_df) == 0 or len(gamma_df) == 0:
                     print(f"  Warning: No data in hadjet or gamma for event {evt_idx}")
                     continue
-                    
+
             except Exception as e:
                 print(f"  Error reading PbPb files for event {evt_idx}: {e}")
                 continue
 
             try:
-                all_particles_for_ep = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, 
-                                                          cone_radius=None, pt_min=0.0, pt_max=None, 
-                                                          event_plane=None)
-                event_plane = calc_event_plane(all_particles_for_ep) if not all_particles_for_ep.empty else 0.0
+                all_spec_for_ep = load_spec_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, pt_min=0.0, pt_max=np.inf, event_plane=None)
+                all_newcon_for_ep = load_newconrecom_particles(pbpb_path, jet_eta=None, jet_phi=None, cone_radius=None, event_plane=None)
+                all_particles_for_ep = pd.concat([all_spec_for_ep, all_newcon_for_ep], ignore_index=True)
+                event_plane = calc_event_plane(all_particles_for_ep)
             except Exception as e:
                 print(f"  Warning: Error calculating event plane for event {evt_idx}: {e}")
                 event_plane = 0.0
@@ -1107,15 +1118,15 @@ def energy_energy_correlator_pbpbpp(
                 jet_eta = jet_row["eta"]
                 jet_phi_raw = map_ang_mpitopi(np.arctan2(jet_row["py"], jet_row["px"]))
                 jet_phi = map_ang_mpitopi(jet_phi_raw - event_plane)
-                
+
                 if not np.isfinite(jet_pt) or not np.isfinite(jet_eta) or not np.isfinite(jet_phi):
                     print(f"  Warning: Invalid jet values for event {evt_idx}")
                     continue
-                    
+
                 if jet_pt <= 0:
                     print(f"  Warning: Invalid jet pT ({jet_pt}) for event {evt_idx}")
                     continue
-                    
+
             except Exception as e:
                 print(f"  Error processing jet data for event {evt_idx}: {e}")
                 continue
@@ -1129,7 +1140,7 @@ def energy_energy_correlator_pbpbpp(
                 print(f"  Error processing gamma data for event {evt_idx}: {e}")
                 continue
 
-            active_pt_bins = [(pt_min, pt_max) for pt_min, pt_max in gamma_pt_bins 
+            active_pt_bins = [(pt_min, pt_max) for pt_min, pt_max in gamma_pt_bins
                              if pt_min <= pb_gamma_pt < pt_max]
             if not active_pt_bins:
                 print(f"  Warning: No active pT bins for gamma pT {pb_gamma_pt}")
@@ -1140,7 +1151,7 @@ def energy_energy_correlator_pbpbpp(
             if match_idx == -1:
                 print(f"  Warning: No matching PP event found for PbPb event {evt_idx}")
                 continue
-                
+
             available_pp_events_for_loop2.pop(match_idx)
 
             pp_path = os.path.join(pp_datapath, f"event{matched_pp_idx}")
@@ -1149,60 +1160,61 @@ def energy_energy_correlator_pbpbpp(
                 if not os.path.exists(pp_hadjet_file):
                     print(f"  Warning: PP hadjet.dat not found for event {matched_pp_idx}")
                     continue
-                    
-                pp_hadjet_df = pd.read_csv(pp_hadjet_file, sep='\s+', 
+
+                pp_hadjet_df = pd.read_csv(pp_hadjet_file, sep=r'\s+',
                                          names=["jno","px","py","pz","E","eta"], engine='python')
                 if pp_hadjet_df.empty:
                     print(f"  Warning: Empty PP hadjet data for event {matched_pp_idx}")
                     continue
-                    
+
                 pp_jet_row = pp_hadjet_df.iloc[0]
                 pp_jet_pt = np.sqrt(pp_jet_row["px"]**2 + pp_jet_row["py"]**2)
                 pp_jet_eta = pp_jet_row["eta"]
                 pp_jet_phi = map_ang_mpitopi(np.arctan2(pp_jet_row["py"], pp_jet_row["px"]))
-                
+
                 if not np.isfinite(pp_jet_pt) or not np.isfinite(pp_jet_eta) or not np.isfinite(pp_jet_phi):
                     print(f"  Warning: Invalid PP jet values for event {matched_pp_idx}")
                     continue
-                    
+
             except Exception as e:
                 print(f"  Error processing PP event {matched_pp_idx}: {e}")
                 continue
 
             try:
-                pbpb_newcon_df = load_newconrecom_particles(pbpb_path, jet_eta, jet_phi, 
+
+                pbpb_newcon_df = load_newconrecom_particles(pbpb_path, jet_eta, jet_phi,
                                                            cone_radius=MAX_DR, event_plane=event_plane)
                 pp_hadron_df = load_hadron_particles(pp_path, pp_jet_eta, pp_jet_phi)
-                
-                pbpb_spec_df = load_spec_particles(pbpb_path, jet_eta, jet_phi, cone_radius=MAX_DR, 
-                                                  pt_min=0.0, pt_max=None, event_plane=event_plane)
-                
+
+                pbpb_spec_df = load_spec_particles(pbpb_path, jet_eta, jet_phi, cone_radius=MAX_DR,
+                                                  pt_min=0.0, pt_max=np.inf, event_plane=event_plane)
+
                 dfs_to_concat = []
                 if not pbpb_newcon_df.empty:
                     dfs_to_concat.append(pbpb_newcon_df)
                 if not pbpb_spec_df.empty:
                     dfs_to_concat.append(pbpb_spec_df)
-                    
+
                 pbpb_signal_df = pd.concat(dfs_to_concat, ignore_index=True) if dfs_to_concat else pd.DataFrame()
 
-                hydro_m1_df = load_colbt_mixed_particles(evt_idx, "m1", jet_eta, jet_phi, 
+                hydro_m1_df = load_colbt_mixed_particles(evt_idx, "m1", jet_eta, jet_phi,
                                                         cone_radius=MAX_DR, event_plane=event_plane)
-                hydro_m2_df = load_colbt_mixed_particles(evt_idx, "m2", jet_eta, jet_phi, 
+                hydro_m2_df = load_colbt_mixed_particles(evt_idx, "m2", jet_eta, jet_phi,
                                                         cone_radius=MAX_DR, event_plane=event_plane)
 
-                rotated_hadron_df = rotate_particles_to_match_axes(pp_hadron_df, pp_jet_eta, 
+                rotated_hadron_df = rotate_particles_to_match_axes(pp_hadron_df, pp_jet_eta,
                                                                   pp_jet_phi, jet_eta, jet_phi)
-                pp_mixed_df = load_colbt_mixed_particles(evt_idx, "mixed", jet_eta, jet_phi, 
+                pp_mixed_df = load_colbt_mixed_particles(evt_idx, "mixed", jet_eta, jet_phi,
                                                         cone_radius=MAX_DR, event_plane=event_plane)
-                
+
                 dfs_to_concat_pp = []
                 if not rotated_hadron_df.empty:
                     dfs_to_concat_pp.append(rotated_hadron_df)
                 if not pp_mixed_df.empty:
                     dfs_to_concat_pp.append(pp_mixed_df)
-                    
+
                 pp_signal_df = pd.concat(dfs_to_concat_pp, ignore_index=True) if dfs_to_concat_pp else pd.DataFrame()
-                
+
                 pp_m1_df = hydro_m1_df.copy() if not hydro_m1_df.empty else pd.DataFrame()
                 pp_m2_df = hydro_m2_df.copy() if not hydro_m2_df.empty else pd.DataFrame()
 
@@ -1213,21 +1225,25 @@ def energy_energy_correlator_pbpbpp(
 
             try:
                 for p_cut in p_ch_T_cuts:
-                    
+
                     pbpb_signal_f = pbpb_signal_df[pbpb_signal_df["pt"] >= p_cut] if not pbpb_signal_df.empty else pd.DataFrame()
                     pbpb_hydro_m1_f = hydro_m1_df[hydro_m1_df["pt"] >= p_cut] if not hydro_m1_df.empty else pd.DataFrame()
                     pbpb_hydro_m2_f = hydro_m2_df[hydro_m2_df["pt"] >= p_cut] if not hydro_m2_df.empty else pd.DataFrame()
                     pbpb_newcon_f = pbpb_newcon_df[pbpb_newcon_df["pt"] >= p_cut] if not pbpb_newcon_df.empty else pd.DataFrame()
                     pbpb_spec_f = pbpb_spec_df[pbpb_spec_df["pt"] >= p_cut] if not pbpb_spec_df.empty else pd.DataFrame()
-                    
+
                     pp_signal_f = pp_signal_df[pp_signal_df["pt"] >= p_cut] if not pp_signal_df.empty else pd.DataFrame()
                     pp_hadron_cone_f = rotated_hadron_df[rotated_hadron_df["pt"] >= p_cut] if not rotated_hadron_df.empty else pd.DataFrame()
                     pp_m1_f = pp_m1_df[pp_m1_df["pt"] >= p_cut] if not pp_m1_df.empty else pd.DataFrame()
                     pp_m2_f = pp_m2_df[pp_m2_df["pt"] >= p_cut] if not pp_m2_df.empty else pd.DataFrame()
-                    
-                    hist_key = (pt_min, pt_max, p_cut) if (pt_min, pt_max) in active_pt_bins else None
-                    ratio_hist_info = compressed_ratio_histograms.get(hist_key) if hist_key and 'compressed_ratio_histograms' in locals() else None
-                    
+
+                    ratio_hist_info = None
+                    for pt_min_b, pt_max_b in active_pt_bins:
+                        hist_key = (pt_min_b, pt_max_b, p_cut)
+                        ratio_hist_info = compressed_ratio_histograms.get(hist_key)
+                        if ratio_hist_info is not None:
+                            break
+
                     try:
                         _fill_eec_self_pairs(pbpb_signal_f, jet_pt, jet_eta, jet_phi, hists["pbpb_signal"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
                         _fill_eec_cross_pairs(pbpb_signal_f, pbpb_hydro_m1_f, jet_pt, jet_eta, jet_phi, hists["pbpb_sm1"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
@@ -1235,8 +1251,8 @@ def energy_energy_correlator_pbpbpp(
                         _fill_eec_cross_pairs(pbpb_hydro_m1_f, pbpb_hydro_m2_f, jet_pt, jet_eta, jet_phi, hists["pbpb_m1m2"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
                         _fill_eec_cross_pairs(pbpb_spec_f, pbpb_hydro_m1_f, jet_pt, jet_eta, jet_phi, hists["pbpb_spec_m1"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
                         _fill_eec_self_pairs(pbpb_newcon_f, jet_pt, jet_eta, jet_phi, hists["pbpb_newcon_cone"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
-                        
-                        _fill_eec_self_pairs(pp_signal_f, pp_jet_pt, jet_eta, pp_jet_phi, hists["pp_signal"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
+
+                        _fill_eec_self_pairs(pp_signal_f, pp_jet_pt, jet_eta, jet_phi, hists["pp_signal"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
                         _fill_eec_cross_pairs(pp_signal_f, pp_m1_f, pp_jet_pt, jet_eta, jet_phi, hists["pp_sm1"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
                         _fill_eec_self_pairs(pp_m1_f, pp_jet_pt, jet_eta, jet_phi, hists["pp_m1m1"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
                         _fill_eec_cross_pairs(pp_m1_f, pp_m2_f, pp_jet_pt, jet_eta, jet_phi, hists["pp_m1m2"], active_pt_bins, p_cut, n_exponents, delta_r_max, ratio_hist_info)
@@ -1250,7 +1266,7 @@ def energy_energy_correlator_pbpbpp(
                     if pt_min <= pb_gamma_pt < pt_max:
                         pbpb_jet_counts.Fill(i)
                         pp_jet_counts.Fill(i)
-                        
+
                 processed_pb_events += 1
                 processed_pp_events += 1
                 print(f"Progress: {processed_pb_events}/{end_file-start_file} event pairs processed.")
@@ -1261,13 +1277,13 @@ def energy_energy_correlator_pbpbpp(
                 print(f"  Error in EEC calculation for event {evt_idx}: {e}")
                 traceback.print_exc()
                 continue
-                
+
         except Exception as e:
             print(f"  CRITICAL ERROR processing event {evt_idx}: {e}")
             traceback.print_exc()
             continue
     print(f"\nCompleted processing. Processed {processed_pb_events} PbPb and {processed_pp_events} PP events.")
-    
+
     print("Saving EEC histograms...")
     for prefix in hists:
         path_parts = prefix.split('_'); top_dir_name_internal = path_parts[0]
@@ -1290,7 +1306,7 @@ if __name__ == '__main__':
     pbpb_datapath  = "/home/CoLBT"
     pp_datapath    = "/home/PP"
     hydro_datapath = "/home/Hydrobackground"
-    outfilename    = "/home/EEC_embed_augmented_expt_Regionalt.root"
+    outfilename    = "/home/EEC_paper_macros/final_paper_macros/EEC_embed_augmented_expt_Regionalt_etac.root"
     energy_energy_correlator_pbpbpp(
         pbpb_datapath, pp_datapath, hydro_datapath, outfilename,
         start_file=0, end_file=7999, pp_start=0, pp_end=7999
